@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "OmaPill Downloads",
+  "version": "0.1.0",
+  "description": "Show browser download progress in your local OmaPill widget.",
+  "permissions": ["downloads", "nativeMessaging", "alarms"],
+  "background": {"service_worker": "worker.js"}
+}

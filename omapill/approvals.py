@@ -1,0 +1,70 @@
+from __future__ import annotations
+import asyncio
+import hashlib
+import json
+import time
+import uuid
+
+class Approvals:
+    def __init__(self, changed=lambda: None):
+        self.pending = {}
+        self.changed = changed
+
+    def create(self, data, timeout=300):
+        provider = data.get("provider")
+        if provider not in ("Claude", "Codex") or not data.get("session"):
+            raise ValueError("Approval must identify its provider and session")
+        details = json.dumps(data.get("details", {}), ensure_ascii=False, indent=2)
+        if len(details) > 256 * 1024:
+            raise ValueError("Request too large to review in OmaPill; use the agent UI")
+        identity = uuid.uuid4().hex
+        record = {"id": identity, "provider": provider, "session": str(data["session"]),
+                  "title": str(data.get("title", "Permission requested")), "cwd": str(data.get("cwd", "")),
+                  "details": details, "expires": time.time() + min(300, max(1, timeout))}
+        record["fingerprint"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
+        self.pending[identity] = (record, asyncio.get_running_loop().create_future())
+        self.changed()
+        return identity
+
+    def records(self):
+        return [dict(record) for record, _ in self.pending.values()]
+
+    def wait(self, identity):
+        # Capture before scheduling: the UI may resolve and remove this entry
+        # before the waiter coroutine first runs.
+        record, future = self.pending[identity]
+        return self._wait(identity, record, future)
+
+    async def _wait(self, identity, record, future):
+        try:
+            return await asyncio.wait_for(future, max(0, record["expires"] - time.time()))
+        except asyncio.TimeoutError:
+            return "deny"
+        finally:
+            self.pending.pop(identity, None)
+            self.changed()
+
+    def resolve(self, identity, fingerprint, decision):
+        if decision not in ("allow", "deny"):
+            raise ValueError("Choose Allow once or Deny")
+        entry = self.pending.get(identity)
+        if not entry:
+            raise ValueError("This request is no longer pending")
+        record, future = entry
+        if record["fingerprint"] != fingerprint or record["expires"] <= time.time() or future.done():
+            raise ValueError("This approval expired or was already answered")
+        future.set_result(decision)
+        # Remove synchronously so double-clicks cannot answer it twice.
+        self.pending.pop(identity, None)
+        self.changed()
+        return {"decision": decision, "status": "sent"}
+
+    def cancel(self, identity):
+        entry = self.pending.pop(identity, None)
+        if entry and not entry[1].done():
+            entry[1].set_result("deny")
+        self.changed()
+
+    def close(self):
+        for identity in list(self.pending):
+            self.cancel(identity)
