@@ -332,10 +332,17 @@ def _remote_post_sync_script(
     # 6. Reload shell truthfully; roll back if --require-reload fails, and re-verify live manifest post-reload.
     if restart:
         lines.extend([
+            'export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"',
+            'export LANG="${LANG:-C.UTF-8}"',
+            'if [ -z "${OMARCHY_PATH:-}" ]; then',
+            '  if [ -d "$HOME/.local/share/omarchy" ]; then export OMARCHY_PATH="$HOME/.local/share/omarchy";',
+            '  elif [ -d "/usr/share/omarchy" ]; then export OMARCHY_PATH="/usr/share/omarchy"; fi',
+            'fi',
             'RELOAD_STATE="unverified"',
             'RELOAD_NOTE=""',
             'if command -v omarchy-shell >/dev/null 2>&1; then',
             '  if OUT=$(omarchy-shell shell reloadPlugins 2>&1); then',
+            '    case "$OUT" in *"Function not found"*) OUT=$(omarchy-shell shell rescanPlugins 2>&1) || true ;; esac',
             '    RELOAD_STATE="ok"',
             '  else',
             '    RELOAD_STATE="failed"',
