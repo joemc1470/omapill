@@ -65,7 +65,53 @@ Rectangle {
             ToggleRow { width: parent.width; text: "Blip iMessage toasts"; checked: root.settings.blipMessages === true; onToggled: v => root.shelf.setting("blipMessages", v) }
             ToggleRow { width: parent.width; text: "Calendar notifications"; checked: root.settings.calendarNotifications !== false; onToggled: v => root.shelf.setting("calendarNotifications", v) }
             ToggleRow { width: parent.width; text: "OBS Studio controls"; checked: root.settings.obs === true; onToggled: v => root.shelf.setting("obs", v) }
+            Column {
+                visible: root.settings.obs === true
+                width: parent.width
+                spacing: 4
+                IslandField {
+                    id: obsUrlField
+                    width: parent.width
+                    label: "OBS WEBSOCKET URL"
+                    placeholderText: "ws://127.0.0.1:4455"
+                    text: root.settings.obsUrl || "ws://127.0.0.1:4455"
+                    onEditingFinished: if (text.trim() !== (root.settings.obsUrl || "")) root.shelf.setting("obsUrl", text.trim())
+                    onSubmit: editingFinished()
+                }
+                IslandField {
+                    id: obsPassField
+                    width: parent.width
+                    label: "OBS PASSWORD (WRITE-ONLY)"
+                    echoMode: TextInput.Password
+                    placeholderText: "Leave blank if none"
+                    onEditingFinished: if (text.length > 0) { root.shelf.setting("obsPassword", text); text = ""; }
+                    onSubmit: editingFinished()
+                }
+            }
             ToggleRow { width: parent.width; text: "Homelab & 3D Printers"; checked: root.settings.homelab === true; onToggled: v => root.shelf.setting("homelab", v) }
+            Column {
+                visible: root.settings.homelab === true
+                width: parent.width
+                spacing: 4
+                IslandField {
+                    id: haUrlField
+                    width: parent.width
+                    label: "HOME ASSISTANT URL"
+                    placeholderText: "https://ha.local:8123"
+                    text: root.settings.haUrl || ""
+                    onEditingFinished: if (text.trim() !== (root.settings.haUrl || "")) root.shelf.setting("haUrl", text.trim())
+                    onSubmit: editingFinished()
+                }
+                IslandField {
+                    id: haTokField
+                    width: parent.width
+                    label: "HA LONG-LIVED TOKEN (WRITE-ONLY)"
+                    echoMode: TextInput.Password
+                    placeholderText: "Paste token and press Enter"
+                    onEditingFinished: if (text.length > 0) { root.shelf.setting("haToken", text); text = ""; }
+                    onSubmit: editingFinished()
+                }
+            }
             ToggleRow { width: parent.width; text: "Live voice dictation"; checked: root.settings.dictation === true; onToggled: v => root.shelf.setting("dictation", v) }
         }
     }

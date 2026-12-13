@@ -284,46 +284,54 @@ Item {
         }
 
         // Generic v2 Live-Activity slot (OBS LIVE/REC, 3D printer progress, custom RPC)
-        Row {
+        Item {
             id: activityRow
             visible: root.rightKind === "activity"
             anchors.verticalCenter: parent.verticalCenter
-            spacing: 5
-            Glyph {
-                visible: !!(root.topActivity && root.topActivity.icon)
+            implicitWidth: activityRowInner.implicitWidth
+            implicitHeight: Math.max(20, activityRowInner.implicitHeight)
+            width: implicitWidth
+            height: implicitHeight
+            Row {
+                id: activityRowInner
                 anchors.verticalCenter: parent.verticalCenter
-                text: root.topActivity?.icon || ""
-                size: 13
-                color: root.activityTint(root.topActivity)
-            }
-            Rectangle {
-                visible: !(root.topActivity && root.topActivity.icon)
-                width: 7; height: 7; radius: 3.5
-                anchors.verticalCenter: parent.verticalCenter
-                color: root.activityTint(root.topActivity)
-                SequentialAnimation on opacity {
-                    running: root.rightKind === "activity" && Style.duration(1) > 0
-                    loops: Animation.Infinite
-                    NumberAnimation { to: 0.35; duration: Style.duration(650) }
-                    NumberAnimation { to: 1; duration: Style.duration(650) }
-                }
-            }
-            IslandText {
-                anchors.verticalCenter: parent.verticalCenter
-                width: Math.min(implicitWidth, 145)
-                font.pixelSize: 11; font.weight: Font.DemiBold; font.features: ({"tnum": 1})
-                color: root.activityTint(root.topActivity)
-                text: root.topActivity ? (root.topActivity.label || "") : ""
-            }
-            Rectangle {
-                visible: root.topActivity && root.topActivity.progress !== null && root.topActivity.progress !== undefined
-                anchors.verticalCenter: parent.verticalCenter
-                width: 28; height: 4; radius: 2; color: "#3a3a3c"
-                Rectangle {
-                    width: parent.width * Math.max(0, Math.min(1, Number(root.topActivity?.progress || 0)))
-                    height: parent.height; radius: 2
+                spacing: 5
+                Glyph {
+                    visible: !!(root.topActivity && root.topActivity.icon)
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: root.topActivity?.icon || ""
+                    size: 13
                     color: root.activityTint(root.topActivity)
-                    Behavior on width { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+                }
+                Rectangle {
+                    visible: !(root.topActivity && root.topActivity.icon)
+                    width: 7; height: 7; radius: 3.5
+                    anchors.verticalCenter: parent.verticalCenter
+                    color: root.activityTint(root.topActivity)
+                    SequentialAnimation on opacity {
+                        running: root.rightKind === "activity" && Style.duration(1) > 0
+                        loops: Animation.Infinite
+                        NumberAnimation { to: 0.35; duration: Style.duration(650) }
+                        NumberAnimation { to: 1; duration: Style.duration(650) }
+                    }
+                }
+                IslandText {
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: Math.min(implicitWidth, 145)
+                    font.pixelSize: 11; font.weight: Font.DemiBold; font.features: ({"tnum": 1})
+                    color: root.activityTint(root.topActivity)
+                    text: root.topActivity ? (root.topActivity.label || "") : ""
+                }
+                Rectangle {
+                    visible: root.topActivity && root.topActivity.progress !== null && root.topActivity.progress !== undefined
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: 28; height: 4; radius: 2; color: "#3a3a3c"
+                    Rectangle {
+                        width: parent.width * Math.max(0, Math.min(1, Number(root.topActivity?.progress || 0)))
+                        height: parent.height; radius: 2
+                        color: root.activityTint(root.topActivity)
+                        Behavior on width { NumberAnimation { duration: Style.duration(160); easing.type: Easing.OutCubic } }
+                    }
                 }
             }
             MouseArea {

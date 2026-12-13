@@ -302,7 +302,10 @@ Item {
     readonly property int chromeHeight: headerHeight + pad + (editing ? trayHeight : 0)
     readonly property int visibleCardsHeight: Math.max(Math.min(cardsHeight, cardHeight), Math.min(cardsHeight, 2 * cardHeight + gap, maxHeight - chromeHeight))
     readonly property int preferredWidth: Math.min(maxWidth, pad * 2 + Math.max(cards.length ? cardsWidth : 320, editing ? trayWidth : 0, 560))
-    readonly property int preferredHeight: chromeHeight + visibleCardsHeight
+    readonly property int preferredHeight: Math.max(
+        chromeHeight + visibleCardsHeight,
+        settingsOpen ? Math.min(maxHeight, headerHeight + 372) : 0
+    )
 
     function act(op, data) { interacted(); if (service) service.command(op, data || {}); }
     function setting(key, value) { interacted(); if (service) service.setting(key, value); }
