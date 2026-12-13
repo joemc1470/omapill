@@ -41,7 +41,7 @@ BarWidget {
     readonly property color accent: Color.accent
 
     // Bar slot follows the compact island so neighbours slide instead of being covered.
-    implicitWidth: vertical ? barSize : compact.preferredWidth
+    implicitWidth: vertical ? barSize : compact.preferredWidth + Style.space(12) * 2
     implicitHeight: barSize
     Behavior on implicitWidth { NumberAnimation { duration: 300; easing.type: Easing.OutCubic } }
     activeFocusOnTab: true

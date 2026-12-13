@@ -37,8 +37,8 @@ async def system_status():
 def usage_records():
     root = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "omarchy/agents/usage"
     records = []
-    for provider in ("claude", "codex"):
-        path = root / (provider + ".json")
+    for provider, name in (("claude", "claude"), ("codex", "codex"), ("Antigravity", "agy")):
+        path = root / (name + ".json")
         value = load_json(path)
         if isinstance(value, dict):
             records.append({"provider": provider, "record": value, "updated": path.stat().st_mtime})

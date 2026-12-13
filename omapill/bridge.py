@@ -119,6 +119,7 @@ class Bridge:
         self.plex_server = {}
         self.children = []
         self.tasks = set()
+        self.agy_refresh = None
         self.last_shots = set()
         self.download_tracker = Downloads()
         self.calendar_lock = asyncio.Lock()
@@ -178,6 +179,13 @@ class Bridge:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return task
+
+    async def refresh_agy_usage(self):
+        """Antigravity refreshes on its own so a slow or signed-out reader never holds up Claude/Codex."""
+        try: await run("omarchy-agent-usage-update", "--limits-only", "agy", timeout=60)
+        except Exception: return   # not installed / not signed in / timed out: keep the last record
+        self.state["usage"] = usage_records()
+        self.publish()
 
     async def dispatch(self, op, data):
         if not isinstance(data, dict): raise ValueError("Invalid action data")
@@ -307,6 +315,8 @@ class Bridge:
             if not meeting or meeting["end"] < time.time(): raise ValueError("Meeting has ended")
             await run("xdg-open", safe_url(meeting["join"]))
         elif op == "usage.refresh":
+            if not (self.agy_refresh and not self.agy_refresh.done()):
+                self.agy_refresh = self.spawn(self.refresh_agy_usage())
             await run("omarchy-agent-usage-update", "--limits-only", "claude", "codex", timeout=90)
             self.state["usage"] = usage_records()
         elif op == "agent.focus":
