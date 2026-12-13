@@ -417,7 +417,7 @@ class Wave4DeployAndInstallTests(unittest.TestCase):
             for i in range(4):
                 b = backups / f"omapill-backup-20261213T00000{i}Z"
                 (b / "plugin").mkdir(parents=True)
-                (b / "plugin" / "manifest.json").write_text('{"version":"2.0.0"}')
+                (b / "plugin" / "manifest.json").write_text('{"id":"io.github.joemc1470.omapill","version":"2.0.0"}')
                 os.utime(b, (1000 + i, 1000 + i))
 
             removed = self.install.prune_backups(backups, keep=3)
@@ -621,10 +621,11 @@ class Wave4MetadataAndDropActionTests(unittest.IsolatedAsyncioTestCase):
         drop_actions._verify_stripped_image_bytes(cleaned_jpg, ".jpg")
 
         # Probe 4: WebP RIFF verification rejects remaining EXIF/XMP chunks and accepts clean WebP
-        dirty_webp = _make_webp([(b"VP8 ", b"\x00\x01\x02\x03"), (b"EXIF", b"GPS-WEBP")])
+        valid_vp8 = b"\x10\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"
+        dirty_webp = _make_webp([(b"VP8 ", valid_vp8), (b"EXIF", b"GPS-WEBP")])
         with self.assertRaises(ValueError):
             drop_actions._verify_stripped_image_bytes(dirty_webp, ".webp")
-        clean_webp = _make_webp([(b"VP8 ", b"\x00\x01\x02\x03")])
+        clean_webp = _make_webp([(b"VP8 ", valid_vp8)])
         drop_actions._verify_stripped_image_bytes(clean_webp, ".webp")
 
     async def test_m_r2_05_m_r2_06_worker_verify_cancel_zip_stream_cap_and_real_success(self):

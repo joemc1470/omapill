@@ -736,7 +736,7 @@ class DeployInstallIntegrateTests(unittest.TestCase):
             for i in range(6):
                 d = backups / f"omapill-backup-20261213T00000{i}Z"
                 (d / "plugin").mkdir(parents=True)
-                (d / "plugin" / "manifest.json").write_text('{"version":"2.0.0"}')
+                (d / "plugin" / "manifest.json").write_text('{"id":"io.github.joemc1470.omapill","version":"2.0.0"}')
                 os.utime(d, (1000 + i, 1000 + i))
             removed = deploy.prune_backups(backups, keep=3)
             self.assertEqual(len(removed), 3)

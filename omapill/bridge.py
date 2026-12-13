@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 from .activities import ActivityManager, EXTERNAL_ALLOWED_CLICK_OPS, ModeManager, VALID_MODES
 from .adapters import DictationAdapter, HomelabAdapter, ObsAdapter
-from .adapters.homelab import _format_eta, validate_entity_id, validate_http_url
+from .adapters.homelab import _format_eta, normalized_origin as _ha_normalized_origin, validate_entity_id, validate_http_url
 from .adapters.ws_client import validate_ws_url
 from .approvals import Approvals
 from .downloads import Downloads, scan_media_captures
@@ -125,20 +125,20 @@ def _sanitize_public_url(value) -> str:
     cleaned = _CONTROL_CHARS_RE.sub("", value).strip()
     if not cleaned:
         return ""
-    parsed = urlsplit(cleaned)
-    scheme = parsed.scheme.lower()
-    host = parsed.hostname
-    if not scheme or not host:
-        return ""
     try:
+        parsed = urlsplit(cleaned)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        if not scheme or not host:
+            return ""
         port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return ""
+        host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+        return urlunsplit((scheme, netloc, parsed.path or "", "", ""))
     except ValueError:
         return ""
-    if port is not None and not (1 <= port <= 65535):
-        return ""
-    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
-    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
-    return urlunsplit((scheme, netloc, parsed.path or "", "", ""))
 
 
 def _sanitize_public_printers(value) -> list[dict[str, str]]:
@@ -1070,7 +1070,8 @@ class Bridge:
                     self.store.key = await asyncio.to_thread(self.store.unlock_key, has_pins)
                 self.store.pin(data["id"], data["pinned"])
         elif op == "clipboard.delete":
-            self.store.delete_clip(data["id"])
+            async with self.key_lock:
+                self.store.delete_clip(data["id"])
         elif op == "approval.resolve":
             return self.approvals.resolve(data["id"], data["fingerprint"], data["decision"])
         elif op == "audio.set":
@@ -1256,7 +1257,21 @@ class Bridge:
                 value = validate_screenshot_dir(value)
             if key in SHELF_SETTINGS and not SHELF_SETTINGS[key](value):
                 raise ValueError("Invalid value for " + key)
+            prev_ha_url = self.state["settings"].get("haUrl")
             self.state["settings"][key] = value
+            if key == "haUrl":
+                if _ha_normalized_origin(prev_ha_url) != _ha_normalized_origin(value):
+                    # Changing the Home Assistant server origin invalidates any prior inline token
+                    # so credentials from the previous server are never sent to the new host.
+                    self.state["settings"].pop("haToken", None)
+                    self.state["settings"].pop("token", None)
+                    self.state["settings"].pop("haTokenOrigin", None)
+            elif key == "haToken":
+                origin = _ha_normalized_origin(self.state["settings"].get("haUrl"))
+                if value and origin:
+                    self.state["settings"]["haTokenOrigin"] = origin
+                else:
+                    self.state["settings"].pop("haTokenOrigin", None)
             for short_key, long_key in _ADAPTER_ALIAS_PAIRS:
                 if key == short_key:
                     self.state["settings"][long_key] = value

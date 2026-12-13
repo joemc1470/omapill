@@ -60,6 +60,31 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def normalized_origin(url: Any) -> str:
+    """Return canonical ``scheme://host:effective_port`` origin, or ``""`` if invalid."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        return ""
+    try:
+        parsed = urlparse(cleaned)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https"):
+            return ""
+        host = parsed.hostname
+        if not host:
+            return ""
+        port = parsed.port
+        if port is not None and not (1 <= port <= 65535):
+            return ""
+    except ValueError:
+        return ""
+    eff_port = port if port is not None else (443 if scheme == "https" else 80)
+    host_fmt = f"[{host.lower()}]" if ":" in host else host.lower()
+    return f"{scheme}://{host_fmt}:{eff_port}"
+
+
 def validate_http_url(
     url: str,
     *,
@@ -107,13 +132,19 @@ def validate_entity_id(entity_id: str, expected_domain: str | None = None) -> st
     return cleaned
 
 
-def lookup_ha_token_from_keyring(service: str = "omapill", key: str = "ha_token") -> str:
-    """Optional secret-tool lookup for Home Assistant Bearer token (never logged)."""
+def lookup_ha_token_from_keyring(
+    service: str = "omapill",
+    key: str = "ha_token",
+    *,
+    origin: str = "",
+) -> str:
+    """Optional secret-tool lookup for Home Assistant Bearer token bound to an origin (never logged)."""
     if not shutil.which("secret-tool"):
         return ""
+    scoped_key = f"{key}:{origin}" if origin else key
     try:
         proc = subprocess.run(
-            ["secret-tool", "lookup", "service", service, "key", key],
+            ["secret-tool", "lookup", "service", service, "key", scoped_key],
             capture_output=True,
             text=True,
             timeout=5,
@@ -158,6 +189,40 @@ def _printer_label(name: str, progress: float | None, eta_min: float | None, sta
     return f"{name} · {state}"
 
 
+_ALLOWED_PRINTER_CFG_KEYS = (
+    "id",
+    "name",
+    "state_entity",
+    "progress_entity",
+    "eta_entity",
+    "error_entity",
+    "stateEntity",
+    "progressEntity",
+    "etaEntity",
+    "errorEntity",
+)
+
+
+def _sanitize_configured_printers(raw_printers: Any) -> list[dict[str, str]]:
+    """Canonical strict-string printer config schema (rejects nested dicts/lists)."""
+    if not isinstance(raw_printers, list):
+        return []
+    out: list[dict[str, str]] = []
+    for cfg in raw_printers[:MAX_PRINTERS]:
+        if not isinstance(cfg, dict):
+            continue
+        clean: dict[str, str] = {}
+        for k in _ALLOWED_PRINTER_CFG_KEYS:
+            v = cfg.get(k)
+            if isinstance(v, str):
+                text = v.strip()[:160]
+                if text:
+                    clean[k] = text
+        if clean:
+            out.append(clean)
+    return out
+
+
 def parse_ha_states(
     states: list[dict[str, Any]],
     *,
@@ -176,12 +241,26 @@ def parse_ha_states(
         for idx, cfg in enumerate(configured_printers[:MAX_PRINTERS]):
             if not isinstance(cfg, dict):
                 continue
-            pid = str(cfg.get("id") or f"printer_{idx + 1}")
-            name = str(cfg.get("name") or pid).strip()[:40]
-            state_row = by_id.get(str(cfg.get("state_entity", ""))) or {}
-            prog_row = by_id.get(str(cfg.get("progress_entity", ""))) or {}
-            eta_row = by_id.get(str(cfg.get("eta_entity", ""))) or {}
-            err_row = by_id.get(str(cfg.get("error_entity", ""))) or {}
+            raw_pid = cfg.get("id")
+            pid = raw_pid.strip()[:40] if isinstance(raw_pid, str) and raw_pid.strip() else f"printer_{idx + 1}"
+            raw_name = cfg.get("name")
+            name = raw_name.strip()[:40] if isinstance(raw_name, str) and raw_name.strip() else pid
+            state_ent = cfg.get("state_entity") if isinstance(cfg.get("state_entity"), str) else (
+                cfg.get("stateEntity") if isinstance(cfg.get("stateEntity"), str) else ""
+            )
+            prog_ent = cfg.get("progress_entity") if isinstance(cfg.get("progress_entity"), str) else (
+                cfg.get("progressEntity") if isinstance(cfg.get("progressEntity"), str) else ""
+            )
+            eta_ent = cfg.get("eta_entity") if isinstance(cfg.get("eta_entity"), str) else (
+                cfg.get("etaEntity") if isinstance(cfg.get("etaEntity"), str) else ""
+            )
+            err_ent = cfg.get("error_entity") if isinstance(cfg.get("error_entity"), str) else (
+                cfg.get("errorEntity") if isinstance(cfg.get("errorEntity"), str) else ""
+            )
+            state_row = by_id.get(state_ent) or {}
+            prog_row = by_id.get(prog_ent) or {}
+            eta_row = by_id.get(eta_ent) or {}
+            err_row = by_id.get(err_ent) or {}
 
             raw_state = str(state_row.get("state", "unknown") or "unknown").strip()
             lower_state = raw_state.lower()
@@ -367,7 +446,9 @@ class HomelabAdapter:
 
         self._enabled: bool = False
         self._url: str = ""
+        self._origin: str = ""
         self._token: str = ""
+        self._token_origin: str = ""
         self._use_keyring: bool = True
         self._token_loaded: bool = False
         self._poll_interval: float = DEFAULT_POLL_INTERVAL
@@ -399,9 +480,28 @@ class HomelabAdapter:
         if not isinstance(settings, dict):
             raise ValueError("Homelab settings must be a dict")
         enabled = bool(settings.get("homelab", settings.get("homelabEnabled", settings.get("enabled", False))))
-        raw_url = str(settings.get("haUrl", settings.get("url", "")) or "").strip()
-        token = str(settings.get("haToken", settings.get("token", "")) or "").strip()
+        raw_url_val = settings.get("haUrl", settings.get("url", ""))
+        raw_url = raw_url_val.strip() if isinstance(raw_url_val, str) else ""
+        raw_tok_val = settings.get("haToken", settings.get("token", ""))
+        token = raw_tok_val.strip() if isinstance(raw_tok_val, str) else ""
         use_keyring = bool(settings.get("haUseKeyring", True))
+
+        new_origin = normalized_origin(raw_url) if raw_url else ""
+        explicit_tok_origin = normalized_origin(settings.get("haTokenOrigin"))
+        # Bind inline credentials strictly to their origin: if the server origin changed without
+        # an explicit token update for the new origin, discard the previous server's token.
+        if token:
+            if explicit_tok_origin and new_origin and explicit_tok_origin != new_origin:
+                token = ""
+            elif (
+                self._origin
+                and new_origin
+                and new_origin != self._origin
+                and self._token
+                and token == self._token
+                and explicit_tok_origin != new_origin
+            ):
+                token = ""
 
         if enabled or raw_url:
             if raw_url:
@@ -418,20 +518,26 @@ class HomelabAdapter:
         else:
             poll_interval = max(MIN_POLL_INTERVAL, min(300.0, float(raw_interval)))
 
-        printers = settings.get("haPrinters", settings.get("printers", []))
+        printers = _sanitize_configured_printers(settings.get("haPrinters", settings.get("printers", [])))
         lights = settings.get("haLights", settings.get("lights", []))
         health_map = settings.get("haHealthEntities", settings.get("healthEntities", {}))
 
         self._config_gen += 1
         self._enabled = enabled
         self._url = raw_url
+        self._origin = new_origin
         self._token = token
+        self._token_origin = new_origin if token else ""
         self._use_keyring = use_keyring
         self._token_loaded = bool(token)
         self._poll_interval = poll_interval
-        self._configured_printers = list(printers)[:MAX_PRINTERS] if isinstance(printers, list) else []
-        self._configured_lights = [str(x) for x in lights if isinstance(x, str)][:20] if isinstance(lights, list) else []
-        self._health_entities = dict(health_map) if isinstance(health_map, dict) else {}
+        self._configured_printers = printers
+        self._configured_lights = [x.strip() for x in lights if isinstance(x, str) and x.strip()][:20] if isinstance(lights, list) else []
+        self._health_entities = {
+            k: v.strip()
+            for k, v in health_map.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        } if isinstance(health_map, dict) else {}
 
         self.state["enabled"] = enabled
         if enabled:
@@ -463,17 +569,19 @@ class HomelabAdapter:
             raise ValueError("Homelab integration is disabled")
         gen = self._config_gen
         url = self._url
-        token = self._token
+        origin = self._origin or normalized_origin(url)
+        token = self._token if (self._token and self._token_origin == origin) else ""
         use_keyring = self._use_keyring
         token_loaded = self._token_loaded
 
-        if not token and use_keyring and not token_loaded:
-            looked_up = await asyncio.to_thread(lookup_ha_token_from_keyring)
-            if not self._enabled or self._config_gen != gen:
+        if not token and use_keyring and not token_loaded and origin:
+            looked_up = await asyncio.to_thread(lookup_ha_token_from_keyring, origin=origin)
+            if not self._enabled or self._config_gen != gen or (self._origin or normalized_origin(self._url)) != origin:
                 return None
             if looked_up:
                 token = looked_up
                 self._token = looked_up
+                self._token_origin = origin
                 self._token_loaded = True
         validate_http_url(url, has_credentials=bool(token))
         if not self._enabled or self._config_gen != gen:

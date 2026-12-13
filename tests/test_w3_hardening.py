@@ -552,7 +552,7 @@ class DeployHardeningTests(unittest.TestCase):
             home = Path(tmp)
             live = home / self.deploy.PLUGIN_REL
             (live / "omapill").mkdir(parents=True)
-            (live / "manifest.json").write_text(json.dumps({"version": "1.0.0", "gitSha": "oldsha000000"}))
+            (live / "manifest.json").write_text(json.dumps({"id": "io.github.joemc1470.omapill", "version": "1.0.0", "gitSha": "oldsha000000"}))
             (live / "marker.txt").write_text("v1-live")
 
             stage = home / "stage"
@@ -615,7 +615,7 @@ class DeployHardeningTests(unittest.TestCase):
             (bdir / "random-dir").mkdir()
             legacy = bdir / "1700000000000000000"
             (legacy / "plugin").mkdir(parents=True)
-            (legacy / "plugin" / "manifest.json").write_text('{"version":"1.0.0"}')
+            (legacy / "plugin" / "manifest.json").write_text('{"id":"io.github.joemc1470.omapill","version":"1.0.0"}')
             os.utime(legacy, (100, 100))
             self.deploy.prune_backups(bdir, keep=1)
             self.assertTrue((bdir / "my-notes.txt").is_file())

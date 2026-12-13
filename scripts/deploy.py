@@ -24,13 +24,14 @@ from omapill.deploy_helpers import (  # noqa: E402
     DEFAULT_KEEP_BACKUPS,
     LEGACY_BACKUP_RE,
     MANAGED_BACKUP_RE,
+    PLUGIN_ID,
     ensure_safe_backups_root,
     is_managed_backup_dir,
     prune_backups,
     validate_keep_backups,
 )
 
-ID = "io.github.joemc1470.omapill"
+ID = PLUGIN_ID
 PLUGINS_PARENT_REL = ".config/omarchy/plugins"
 PLUGIN_REL = f"{PLUGINS_PARENT_REL}/{ID}"
 BACKUPS_REL = ".local/state/omapill/backups"
@@ -233,16 +234,46 @@ def _remote_post_sync_script(
     backups_expr = f'"$HOME/{BACKUPS_REL}"'
     backup_entry_expr = f'"$HOME/{BACKUPS_REL}/omapill-backup-{stamp}"'
 
-    verify_py = (
-        'python3 -c \''
-        'import json, pathlib, sys; '
-        'p, exp_sha, exp_ver = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]; '
-        'd = json.loads(p.read_text("utf-8")); '
-        'if not isinstance(d, dict) or not d.get("version"): raise SystemExit("manifest invalid"); '
-        'if exp_ver and d.get("version") != exp_ver: raise SystemExit(f"version mismatch: {d.get(\'version\')} != {exp_ver}"); '
-        'if exp_sha and d.get("gitSha") != exp_sha: raise SystemExit(f"gitSha mismatch: {d.get(\'gitSha\')} != {exp_sha}")'
-        '\' "$DEST/manifest.json" "$EXPECTED_SHA" "$EXPECTED_VER"'
+    verify_src = (
+        "import json, pathlib, sys\n"
+        "p, exp_sha, exp_ver = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+        "d = json.loads(p.read_text('utf-8'))\n"
+        f"if not isinstance(d, dict) or d.get('id') != {PLUGIN_ID!r} or not d.get('version'):\n"
+        "    raise SystemExit('manifest invalid')\n"
+        "if exp_ver and d.get('version') != exp_ver:\n"
+        "    raise SystemExit(f\"version mismatch: {d.get('version')} != {exp_ver}\")\n"
+        "if exp_sha and d.get('gitSha') != exp_sha:\n"
+        "    raise SystemExit(f\"gitSha mismatch: {d.get('gitSha')} != {exp_sha}\")\n"
     )
+    verify_py = f'python3 -c {shlex.quote(verify_src)} "$DEST/manifest.json" "$EXPECTED_SHA" "$EXPECTED_VER"'
+
+    prune_src = (
+        "import json, pathlib, re, shutil, sys\n"
+        "d = pathlib.Path(sys.argv[1])\n"
+        "k = max(1, int(sys.argv[2]))\n"
+        "m1 = re.compile(r'^omapill-backup-\\d{8}T\\d{6}Z(?:-[A-Za-z0-9]+)?$')\n"
+        "m2 = re.compile(r'^\\d{10,20}$')\n"
+        "def is_owned(p):\n"
+        "    if p.is_symlink() or not p.is_dir():\n"
+        "        return False\n"
+        "    if not (m1.fullmatch(p.name) or m2.fullmatch(p.name)):\n"
+        "        return False\n"
+        "    pd = p / 'plugin'\n"
+        "    if pd.is_symlink() or not pd.is_dir():\n"
+        "        return False\n"
+        "    mf = pd / 'manifest.json'\n"
+        "    if mf.is_symlink() or not mf.is_file():\n"
+        "        return False\n"
+        "    try:\n"
+        "        data = json.loads(mf.read_text('utf-8'))\n"
+        "    except Exception:\n"
+        "        return False\n"
+        f"    return isinstance(data, dict) and data.get('id') == {PLUGIN_ID!r}\n"
+        "items = sorted([p for p in d.iterdir() if is_owned(p)], key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)\n"
+        "for stale in items[k:]:\n"
+        "    shutil.rmtree(stale)\n"
+    )
+    prune_py = f'  python3 -c {shlex.quote(prune_src)} "$BACKUPS" {keep_n} || echo "OMAPILL_PRUNE_WARN=backup prune failed" >&2'
 
     lines = [
         "set -eu",
@@ -341,23 +372,14 @@ def _remote_post_sync_script(
         lines.append('echo "OMAPILL_RELOAD=skipped"')
 
     # 7. Commit FIRST: disarm rollback trap BEFORE cleaning prev sibling and pruning backups.
-    # Pruning errors are strictly non-fatal after commit so live is NEVER touched.
+    # Pruning runs only when reload succeeded (or reload was skipped), and errors are non-fatal.
     lines.extend([
         'trap - EXIT',
         'rm -rf "$PREV" || true',
-        'if [ -d "$BACKUPS" ] && [ ! -L "$BACKUPS" ]; then',
-        (
-            '  python3 -c \'import pathlib, re, shutil, sys; '
-            'd=pathlib.Path(sys.argv[1]); k=max(1, int(sys.argv[2])); '
-            'm1=re.compile(r"^omapill-backup-\\d{8}T\\d{6}Z(?:-[A-Za-z0-9]+)?$"); '
-            'm2=re.compile(r"^\\d{10,20}$"); '
-            'ok=lambda p: (not p.is_symlink()) and p.is_dir() and bool(m1.fullmatch(p.name) or m2.fullmatch(p.name)) '
-            'and (p / "plugin").is_dir() and (not (p / "plugin").is_symlink()) '
-            'and (p / "plugin" / "manifest.json").is_file() and (not (p / "plugin" / "manifest.json").is_symlink()); '
-            'items=sorted([p for p in d.iterdir() if ok(p)], key=lambda p:(p.stat().st_mtime_ns, p.name), reverse=True); '
-            '[shutil.rmtree(p) for p in items[k:]]\' '
-            f'"$BACKUPS" {keep_n} || echo "OMAPILL_PRUNE_WARN=backup prune failed" >&2'
-        ),
+        'if [ "${RELOAD_STATE:-skipped}" = "ok" ] || [ "${RELOAD_STATE:-skipped}" = "skipped" ]; then',
+        '  if [ -d "$BACKUPS" ] && [ ! -L "$BACKUPS" ]; then',
+        '  ' + prune_py,
+        '  fi',
         'fi',
     ])
     return "\n".join(lines) + "\n"
@@ -541,12 +563,12 @@ def deploy_host(
                 shutil.rmtree(prev_sibling)
             except OSError as exc:
                 warnings.append(f"prev cleanup failed: {exc}")
-        try:
-            prune_backups(backups_dir, keep=keep_n)
-        except Exception as exc:
-            warnings.append(f"backup prune failed: {exc}")
-
         status = _status_from_reload(reload_state, restart=restart, allow_headless=allow_headless)
+        if status == "deployed":
+            try:
+                prune_backups(backups_dir, keep=keep_n)
+            except Exception as exc:
+                warnings.append(f"backup prune failed: {exc}")
         result: dict[str, Any] = {
             "host": clean_host,
             "dryRun": False,

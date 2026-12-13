@@ -1,11 +1,13 @@
 """Shared safe backup-management helpers for scripts/deploy.py and scripts/install.py."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
 from pathlib import Path
 
+PLUGIN_ID = "io.github.joemc1470.omapill"
 DEFAULT_KEEP_BACKUPS = 3
 MANAGED_BACKUP_RE = re.compile(r"^omapill-backup-\d{8}T\d{6}Z(?:-[A-Za-z0-9]+)?$")
 LEGACY_BACKUP_RE = re.compile(r"^\d{10,20}$")
@@ -45,7 +47,13 @@ def is_managed_backup_dir(path: Path) -> bool:
     if plugin_dir.is_symlink() or not plugin_dir.is_dir():
         return False
     manifest = plugin_dir / "manifest.json"
-    return manifest.is_file() and not manifest.is_symlink()
+    if not (manifest.is_file() and not manifest.is_symlink()):
+        return False
+    try:
+        data = json.loads(manifest.read_text("utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(data, dict) and data.get("id") == PLUGIN_ID
 
 
 def prune_backups(backups_dir: Path, keep: int = DEFAULT_KEEP_BACKUPS) -> list[Path]:

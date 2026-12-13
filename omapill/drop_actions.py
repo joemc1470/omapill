@@ -241,10 +241,25 @@ def classify_dropped_files(
     }
 
 
-def _publish_exclusive(staged_src: Path, dest_dir: Path, stem: str, ext: str, *, mode: int = 0o600) -> Path:
-    """Publish ``staged_src`` into ``dest_dir`` exclusively without overwriting files or following symlinks."""
+def _publish_exclusive(
+    staged_src: Path,
+    dest_dir: Path,
+    stem: str,
+    ext: str,
+    *,
+    mode: int = 0o600,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Publish ``staged_src`` into ``dest_dir`` exclusively without overwriting files or following symlinks.
+
+    Cross-filesystem fallback copies into a hidden private temp file on ``dest_dir``'s
+    filesystem, checking ``cancel_event`` on every chunk, then atomically hard-links into the
+    unique target filename so a cancelled worker NEVER leaves behind an archive or partial file.
+    """
     if dest_dir.is_symlink():
         raise ValueError("Refusing to write drop output into a symlink directory")
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError()
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).lstrip(".") or "omapill-output"
     os.chmod(staged_src, mode)
@@ -252,32 +267,70 @@ def _publish_exclusive(staged_src: Path, dest_dir: Path, stem: str, ext: str, *,
     candidates = [f"{safe_stem}{ext}"] + [f"{safe_stem}-{i}{ext}" for i in range(1, 100)]
     candidates.append(f"{safe_stem}-{uuid.uuid4().hex[:8]}{ext}")
 
-    for name in candidates:
-        target = dest_dir / name
-        try:
-            # Hard-link fails with FileExistsError if target exists (including dangling symlinks).
-            os.link(staged_src, target)
-            return target
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP):
-                raise
-            # Cross-filesystem fallback: open exclusively with O_CREAT | O_EXCL | O_NOFOLLOW.
+    dest_tmp: Path | None = None
+    try:
+        for name in candidates:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            target = dest_dir / name
             try:
-                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                # Hard-link fails with FileExistsError if target exists (including dangling symlinks).
+                os.link(staged_src, target)
+                return target
             except FileExistsError:
                 continue
-            try:
-                with os.fdopen(fd, "wb") as dst_fh, staged_src.open("rb") as src_fh:
-                    shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
-                return target
-            except Exception:
+            except OSError as exc:
+                if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP):
+                    raise
+                # Cross-filesystem fallback: stage privately on dest_dir's filesystem first,
+                # honoring cancel_event per chunk, then atomically link into target.
+                if dest_tmp is None:
+                    tmp_fd, tmp_name = tempfile.mkstemp(prefix=".omapill-pub-", dir=str(dest_dir))
+                    dest_tmp = Path(tmp_name)
+                    os.chmod(dest_tmp, mode)
+                    with os.fdopen(tmp_fd, "wb") as dst_fh, staged_src.open("rb") as src_fh:
+                        while True:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise asyncio.CancelledError()
+                            chunk = src_fh.read(256 * 1024)
+                            if not chunk:
+                                break
+                            dst_fh.write(chunk)
+                if cancel_event is not None and cancel_event.is_set():
+                    raise asyncio.CancelledError()
                 try:
-                    target.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
+                    os.link(dest_tmp, target)
+                    return target
+                except FileExistsError:
+                    continue
+                except OSError as link_exc:
+                    if link_exc.errno not in (errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP):
+                        raise
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+                    try:
+                        with os.fdopen(fd, "wb") as dst_fh, dest_tmp.open("rb") as src_fh:
+                            while True:
+                                if cancel_event is not None and cancel_event.is_set():
+                                    raise asyncio.CancelledError()
+                                chunk = src_fh.read(256 * 1024)
+                                if not chunk:
+                                    break
+                                dst_fh.write(chunk)
+                        return target
+                    except BaseException:
+                        try:
+                            target.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        raise
+    finally:
+        if dest_tmp is not None:
+            try:
+                dest_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
     raise RuntimeError("Could not allocate a unique destination filename")
 
 
@@ -504,8 +557,75 @@ def _parse_jpeg(raw: bytes, *, strip: bool) -> bytes:
     return bytes(out) if out is not None else raw
 
 
+def _read_bounded_bytes(path: Path, max_bytes: int, label: str = "File") -> bytes:
+    """Read at most ``max_bytes + 1`` bytes from ``path`` and fail closed if exceeded."""
+    with path.open("rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size ({max_bytes} bytes)")
+    return raw
+
+
+def _verify_vp8_payload(payload: bytes) -> None:
+    """Validate VP8 lossy keyframe header (min 10 bytes, keyframe bit, start code, non-zero dims)."""
+    if len(payload) < 10:
+        raise ValueError("Stripped WebP verification failed: truncated VP8 bitstream")
+    if (payload[0] & 0x01) != 0:
+        raise ValueError("Stripped WebP verification failed: VP8 frame is not a keyframe")
+    if payload[3:6] != b"\x9d\x01\x2a":
+        raise ValueError("Stripped WebP verification failed: invalid VP8 start code")
+    width = struct.unpack("<H", payload[6:8])[0] & 0x3FFF
+    height = struct.unpack("<H", payload[8:10])[0] & 0x3FFF
+    if width <= 0 or height <= 0:
+        raise ValueError("Stripped WebP verification failed: zero VP8 image dimensions")
+
+
+def _verify_vp8l_payload(payload: bytes) -> None:
+    """Validate VP8L lossless bitstream header (min 5 bytes, 0x2F signature, non-zero dims)."""
+    if len(payload) < 5 or payload[0] != 0x2F:
+        raise ValueError("Stripped WebP verification failed: invalid VP8L bitstream header")
+    bits = struct.unpack("<I", payload[1:5])[0]
+    width = (bits & 0x3FFF) + 1
+    height = ((bits >> 14) & 0x3FFF) + 1
+    if width <= 0 or height <= 0:
+        raise ValueError("Stripped WebP verification failed: zero VP8L dimensions")
+
+
+def _verify_anmf_payload(payload: bytes) -> None:
+    """Validate ANMF animation frame header (16 bytes + non-zero dims + valid sub-bitstream)."""
+    if len(payload) < 16:
+        raise ValueError("Stripped WebP verification failed: truncated ANMF frame")
+    w_minus_1 = payload[6] | (payload[7] << 8) | (payload[8] << 16)
+    h_minus_1 = payload[9] | (payload[10] << 8) | (payload[11] << 16)
+    if (w_minus_1 + 1) <= 0 or (h_minus_1 + 1) <= 0:
+        raise ValueError("Stripped WebP verification failed: invalid ANMF dimensions")
+    sub = payload[16:]
+    pos = 0
+    saw_sub = False
+    while pos < len(sub):
+        if pos + 8 > len(sub):
+            raise ValueError("Stripped WebP verification failed: truncated ANMF sub-chunk")
+        sfourcc = sub[pos:pos + 4]
+        ssize = struct.unpack("<I", sub[pos + 4:pos + 8])[0]
+        spadded = ssize + (ssize & 1)
+        if pos + 8 + ssize > len(sub) or pos + 8 + spadded > len(sub):
+            raise ValueError("Stripped WebP verification failed: truncated ANMF sub-chunk payload")
+        spayload = sub[pos + 8:pos + 8 + ssize]
+        if sfourcc in _WEBP_METADATA_CHUNKS:
+            raise ValueError(f"Stripped WebP verification failed: ANMF metadata chunk {sfourcc!r} remains")
+        if sfourcc == b"VP8 ":
+            _verify_vp8_payload(spayload)
+            saw_sub = True
+        elif sfourcc == b"VP8L":
+            _verify_vp8l_payload(spayload)
+            saw_sub = True
+        pos += 8 + spadded
+    if not saw_sub:
+        raise ValueError("Stripped WebP verification failed: ANMF frame missing VP8/VP8L bitstream")
+
+
 def _verify_stripped_webp_bytes(data: bytes) -> None:
-    """Parse a RIFF/WEBP container and confirm valid structure with zero EXIF or XMP chunks."""
+    """Parse a RIFF/WEBP container and confirm valid image bitstreams with zero EXIF or XMP chunks."""
     if len(data) < 12 or data[0:4] != b"RIFF" or data[8:12] != b"WEBP":
         raise ValueError("Stripped WebP verification failed: invalid RIFF/WEBP header")
     riff_size = struct.unpack("<I", data[4:8])[0]
@@ -522,15 +642,23 @@ def _verify_stripped_webp_bytes(data: bytes) -> None:
         padded = chunk_size + (chunk_size & 1)
         if pos + 8 + chunk_size > n or pos + 8 + padded > n:
             raise ValueError("Stripped WebP verification failed: truncated RIFF chunk payload")
+        payload = data[pos + 8:pos + 8 + chunk_size]
         if fourcc in _WEBP_METADATA_CHUNKS:
             raise ValueError(f"Stripped WebP verification failed: metadata chunk {fourcc!r} remains")
         if fourcc == b"VP8X":
             if chunk_size < 10:
                 raise ValueError("Stripped WebP verification failed: invalid VP8X chunk")
-            flags = data[pos + 8]
+            flags = payload[0]
             if flags & 0x0C:  # bit 2 = XMP (0x04), bit 3 = EXIF (0x08)
                 raise ValueError("Stripped WebP verification failed: VP8X EXIF/XMP flag remains set")
-        if fourcc in _WEBP_IMAGE_CHUNKS:
+        if fourcc == b"VP8 ":
+            _verify_vp8_payload(payload)
+            saw_image = True
+        elif fourcc == b"VP8L":
+            _verify_vp8l_payload(payload)
+            saw_image = True
+        elif fourcc == b"ANMF":
+            _verify_anmf_payload(payload)
             saw_image = True
         pos += 8 + padded
     if not saw_image:
@@ -581,7 +709,7 @@ def strip_image_metadata_bytes(data: bytes, suffix: str) -> bytes:
 
 
 def _strip_stdlib_file(resolved: Path, staged_out: Path, ext: str) -> None:
-    raw = resolved.read_bytes()
+    raw = _read_bounded_bytes(resolved, MAX_IMAGE_BYTES, "Image")
     cleaned = strip_image_metadata_bytes(raw, ext)
     staged_out.write_bytes(cleaned)
 
@@ -593,16 +721,16 @@ def _verify_and_publish_stripped_image(
     ext: str,
     cancel_event: threading.Event | None = None,
 ) -> tuple[Path, int]:
-    """Read, strictly verify, and exclusively publish stripped image off the event loop."""
+    """Read (strictly bounded), verify, and exclusively publish stripped image off the event loop."""
     if not staged_out.is_file():
         raise RuntimeError("Metadata stripping produced no output file")
-    raw = staged_out.read_bytes()
+    raw = _read_bounded_bytes(staged_out, MAX_IMAGE_BYTES, "Stripped image")
     if not raw:
         raise RuntimeError("Metadata stripping produced an empty output file")
     _verify_stripped_image_bytes(raw, ext)
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError()
-    out_path = _publish_exclusive(staged_out, dest_dir, stem, ext)
+    out_path = _publish_exclusive(staged_out, dest_dir, stem, ext, cancel_event=cancel_event)
     return out_path, len(raw)
 
 
@@ -649,14 +777,27 @@ async def strip_exif_and_compress(
                 await asyncio.to_thread(_strip_stdlib_file, resolved, staged_out, ext)
                 method = "stdlib"
 
-            out_path, bytes_after = await asyncio.to_thread(
-                _verify_and_publish_stripped_image,
-                staged_out,
-                dest_dir,
-                f"{resolved.stem}-clean",
-                ext,
-                cancel_event,
+            publish_task = asyncio.create_task(
+                asyncio.to_thread(
+                    _verify_and_publish_stripped_image,
+                    staged_out,
+                    dest_dir,
+                    f"{resolved.stem}-clean",
+                    ext,
+                    cancel_event,
+                )
             )
+            try:
+                out_path, bytes_after = await publish_task
+            except asyncio.CancelledError:
+                cancel_event.set()
+                try:
+                    published = await asyncio.shield(publish_task)
+                    if isinstance(published, tuple) and isinstance(published[0], Path):
+                        published[0].unlink(missing_ok=True)
+                except BaseException:
+                    pass
+                raise
         except asyncio.CancelledError:
             cancel_event.set()
             raise
@@ -742,7 +883,7 @@ def create_zip_bundle(
         _stage_zip_archive(resolved, staged_zip, max_total_bytes, cancel_event=cancel_event)
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError()
-        return _publish_exclusive(staged_zip, target_dir, stem, ".zip")
+        return _publish_exclusive(staged_zip, target_dir, stem, ".zip", cancel_event=cancel_event)
 
 
 async def zip_and_copy_paths(
@@ -784,7 +925,27 @@ async def zip_and_copy_paths(
             # Separate guarded publication step: cancelled work NEVER publishes an archive.
             if cancel_event.is_set():
                 raise asyncio.CancelledError()
-            zip_path = await asyncio.to_thread(_publish_exclusive, staged_zip, target_dir, stem, ".zip")
+            publish_task = asyncio.create_task(
+                asyncio.to_thread(
+                    _publish_exclusive,
+                    staged_zip,
+                    target_dir,
+                    stem,
+                    ".zip",
+                    cancel_event=cancel_event,
+                )
+            )
+            try:
+                zip_path = await publish_task
+            except asyncio.CancelledError:
+                cancel_event.set()
+                try:
+                    published = await asyncio.shield(publish_task)
+                    if isinstance(published, Path):
+                        published.unlink(missing_ok=True)
+                except BaseException:
+                    pass
+                raise
         except asyncio.CancelledError:
             cancel_event.set()
             raise

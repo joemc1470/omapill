@@ -271,6 +271,9 @@ class Store:
         versions) is purged from disk.
         """
         self.key = key
+        # Re-verify which pins still exist in SQLite on the owning thread so any concurrent
+        # deletion while decryption ran on a worker thread can NEVER resurrect a deleted pin.
+        live_pin_ids = {row[0] for row in self.db.execute("SELECT id FROM pins").fetchall()}
         existing_by_id = {e["id"]: e for e in self.history}
         loaded_ids: set[str] = set()
         obsolete_blobs: set[str] = set()
@@ -278,6 +281,8 @@ class Store:
 
         for meta, raw in decrypted:
             identity = meta["id"]
+            if identity not in live_pin_ids:
+                continue
             loaded_ids.add(identity)
             self._pin_payloads[identity] = raw
             self._inline_payloads.pop(identity, None)

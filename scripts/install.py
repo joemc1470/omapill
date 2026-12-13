@@ -139,11 +139,6 @@ def main():
         subprocess.run(["omarchy", "plugin", "validate", str(dest)], check=True)
         if (dest / "omapill").is_dir() and not compileall.compile_dir(str(dest / "omapill"), quiet=1):
             raise RuntimeError("Python bytecode compilation failed in plugin directory")
-    # Prune managed backups strictly AFTER installation and verification succeed.
-    try:
-        prune_backups(backups_parent, keep=MAX_BACKUPS)
-    except Exception as exc:
-        print(f"Warning: backup pruning failed: {exc}", file=sys.stderr)
     # Existing layout entries already enable all of this plugin's kinds.
     # Avoid redundant enable/rescan operations: large plugin collections can reload slowly.
     value = json.loads(shell.read_text()) if shell.exists() else {}
@@ -169,6 +164,11 @@ def main():
     launcher.parent.mkdir(parents=True, exist_ok=True)
     if not launcher.exists():
         launcher.symlink_to(dest / "bin/omapill")
+    # Prune managed backups strictly AFTER all requested installation steps succeed.
+    try:
+        prune_backups(backups_parent, keep=MAX_BACKUPS)
+    except Exception as exc:
+        print(f"Warning: backup pruning failed: {exc}", file=sys.stderr)
     print("Installed", dest, "\nRollback copy:", backup_root)
     print("After an update, run omarchy-restart-shell if the shell keeps old QML cached.")
     if not icon_font_installed():
