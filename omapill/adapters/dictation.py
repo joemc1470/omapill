@@ -124,11 +124,24 @@ class DictationAdapter:
         self._poll_interval: float = 0.5
 
         self._enabled_event = asyncio.Event()
-        self._audio_proc: asyncio.subprocess.Process | None = None
+        self._meter_lock = asyncio.Lock()
+        self._meter_proc: asyncio.subprocess.Process | None = None
         self._audio_task: asyncio.Task[None] | None = None
-        self._stopping_task: asyncio.Task[None] | None = None
+        self._reap_task: asyncio.Task[None] | None = None
+        self._reap_timeout: float = 2.0
 
         self.state: dict[str, Any] = self._blank_state()
+
+    @property
+    def _audio_proc(self) -> asyncio.subprocess.Process | None:
+        return self._meter_proc
+
+    @_audio_proc.setter
+    def _audio_proc(self, proc: asyncio.subprocess.Process | None) -> None:
+        self._meter_proc = proc
+
+    def _should_run_meter(self) -> bool:
+        return bool(self._enabled and self._audio_meter and self.state["state"] == "listening")
 
     def _blank_state(self) -> dict[str, Any]:
         return {
@@ -271,14 +284,29 @@ class DictationAdapter:
         return None
 
     @staticmethod
-    async def _reap_proc(proc: asyncio.subprocess.Process, timeout: float = 2.0) -> None:
-        if proc.returncode is None:
+    async def _reap_proc(
+        proc: asyncio.subprocess.Process,
+        timeout: float = 2.0,
+        *,
+        already_terminated: bool = False,
+    ) -> None:
+        if not already_terminated and proc.returncode is None:
             try:
                 proc.terminate()
             except ProcessLookupError:
                 return
         try:
             await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    return
+            try:
+                await proc.wait()
+            except Exception:
+                pass
         except Exception:
             if proc.returncode is None:
                 try:
@@ -290,8 +318,43 @@ class DictationAdapter:
             except Exception:
                 pass
 
+    async def _teardown_proc_locked(
+        self,
+        proc: asyncio.subprocess.Process | None = None,
+        *,
+        already_terminated: bool = False,
+    ) -> None:
+        """Terminate, kill if needed, and reap the active meter subprocess under ``_meter_lock``."""
+        async with self._meter_lock:
+            target = proc if proc is not None else self._meter_proc
+            if target is None:
+                return
+            await self._reap_proc(target, timeout=self._reap_timeout, already_terminated=already_terminated)
+            if self._meter_proc is target:
+                self._meter_proc = None
+
+    def _schedule_reap(
+        self,
+        proc: asyncio.subprocess.Process | None = None,
+        *,
+        already_terminated: bool = False,
+    ) -> asyncio.Task[None] | None:
+        """Schedule a standalone, non-cancelled reaper task for the active meter subprocess."""
+        target = proc if proc is not None else self._meter_proc
+        if target is None:
+            return self._reap_task if (self._reap_task is not None and not self._reap_task.done()) else None
+        if self._reap_task is not None and not self._reap_task.done():
+            return self._reap_task
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        task = loop.create_task(self._teardown_proc_locked(target, already_terminated=already_terminated))
+        self._reap_task = task
+        return task
+
     def _ensure_audio_meter(self) -> None:
-        if not (self._enabled and self._audio_meter and self.state["state"] == "listening"):
+        if not self._should_run_meter():
             return
         if self._audio_task is not None and not self._audio_task.done():
             return
@@ -299,74 +362,91 @@ class DictationAdapter:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        prev = self._stopping_task
-        self._audio_task = loop.create_task(self._audio_meter_loop(prev_task=prev))
+        self._audio_task = loop.create_task(self._audio_meter_loop())
 
     def _stop_audio_meter_nowait(self) -> None:
-        proc = self._audio_proc
-        if proc is not None and proc.returncode is None:
-            try:
-                proc.terminate()
-            except ProcessLookupError:
-                pass
+        proc = self._meter_proc
         task = self._audio_task
+        self._audio_task = None
         if task is not None and not task.done():
             task.cancel()
-            self._stopping_task = task
-        self._audio_task = None
+        if proc is not None:
+            terminated = False
+            if proc.returncode is None and (self._reap_task is None or self._reap_task.done()):
+                try:
+                    proc.terminate()
+                    terminated = True
+                except ProcessLookupError:
+                    pass
+            # Schedule a standalone shielded reaper under _meter_lock so rapid
+            # off/on/off/on toggles can NEVER cancel reaping or spawn a second process.
+            self._schedule_reap(proc, already_terminated=terminated)
 
     async def stop_audio_meter(self) -> None:
-        tasks: list[asyncio.Task[None]] = []
-        for t in (self._audio_task, self._stopping_task):
-            if t is not None and t not in tasks:
-                tasks.append(t)
-        self._stop_audio_meter_nowait()
-        for t in tasks:
-            if not t.done():
-                t.cancel()
+        task = self._audio_task
+        self._audio_task = None
+        if task is not None and not task.done():
+            task.cancel()
+        if task is not None:
             try:
-                await t
+                await task
             except (asyncio.CancelledError, Exception):
                 pass
-        self._stopping_task = None
-        proc = self._audio_proc
-        if proc is not None:
-            await self._reap_proc(proc, timeout=2.0)
-            if self._audio_proc is proc:
-                self._audio_proc = None
+        reap = self._reap_task
+        if reap is not None and not reap.done():
+            await asyncio.shield(reap)
+        if self._meter_proc is not None:
+            reap2 = self._schedule_reap(self._meter_proc)
+            if reap2 is not None:
+                await asyncio.shield(reap2)
+            else:
+                await self._teardown_proc_locked()
+        if self._reap_task is not None and self._reap_task.done():
+            self._reap_task = None
 
-    async def _audio_meter_loop(self, prev_task: asyncio.Task[None] | None = None) -> None:
-        if prev_task is not None and prev_task is not asyncio.current_task():
-            try:
-                await prev_task
-            except (asyncio.CancelledError, Exception):
-                pass
-        if not (self._enabled and self._audio_meter and self.state["state"] == "listening"):
-            return
-        cmd = build_audio_capture_cmd(self._which)
-        if not cmd:
-            return
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL,
-        )
-        self._audio_proc = proc
+    async def _audio_meter_loop(self) -> None:
+        my_task = asyncio.current_task()
+        proc: asyncio.subprocess.Process | None = None
         try:
+            # Wait for any in-flight shielded reaper to finish before trying to spawn a new process.
+            while self._reap_task is not None and not self._reap_task.done():
+                await asyncio.shield(self._reap_task)
+            async with self._meter_lock:
+                # Re-check under the lock so no second process can ever be spawned while one is alive.
+                if self._meter_proc is not None:
+                    await self._reap_proc(self._meter_proc, timeout=self._reap_timeout)
+                    self._meter_proc = None
+                if not self._should_run_meter() or self._audio_task is not my_task:
+                    return
+                cmd = build_audio_capture_cmd(self._which)
+                if not cmd:
+                    return
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                self._meter_proc = proc
+
             assert proc.stdout is not None
-            while self._enabled and self._audio_meter and self.state["state"] == "listening":
+            while self._should_run_meter() and self._audio_task is my_task:
                 chunk = await proc.stdout.readexactly(PCM_CHUNK_BYTES)
                 self.feed_pcm_chunk(chunk)
         except (asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
-            await self._reap_proc(proc, timeout=2.0)
-            if self._audio_proc is proc:
-                self._audio_proc = None
-            if self._stopping_task is asyncio.current_task():
-                self._stopping_task = None
-            if self.state["state"] != "listening" or not self._audio_meter:
+            if self._audio_task is my_task:
+                self._audio_task = None
+            if proc is not None and self._meter_proc is proc:
+                reap = self._schedule_reap(proc)
+                if reap is not None:
+                    try:
+                        await asyncio.shield(reap)
+                    except asyncio.CancelledError:
+                        # Standalone reap task continues to completion under _meter_lock.
+                        pass
+            if not self._should_run_meter():
                 self.state["bars"] = [0.0] * BAR_COUNT
 
     async def run_forever(self) -> None:

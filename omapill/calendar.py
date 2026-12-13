@@ -40,6 +40,12 @@ def _validate_calendar_url(url: str, *, has_token: bool) -> str:
     host = (parsed.hostname or "").lower()
     if scheme not in ("http", "https") or not host or parsed.username is not None or parsed.password is not None:
         raise ValueError("Invalid calendar request URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid calendar request port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Calendar request port out of range")
     if scheme == "http":
         is_loopback = host == "localhost"
         if not is_loopback:

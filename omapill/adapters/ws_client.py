@@ -6,10 +6,11 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import ssl
 import struct
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -39,6 +40,12 @@ class WebSocketFrame:
     masked: bool = False
 
 
+_WS_SECRET_PARAM_RE = re.compile(
+    r"(token|password|passwd|pwd|secret|api[_-]?key|auth|bearer|credential|private[_-]?key|session|cookie|key)",
+    re.IGNORECASE,
+)
+
+
 def validate_ws_url(url: str) -> tuple[str, str, int, str]:
     """Validate a ``ws://`` or ``wss://`` URL and return ``(scheme, host, port, target)``."""
     if not isinstance(url, str) or not url.strip():
@@ -53,7 +60,17 @@ def validate_ws_url(url: str) -> tuple[str, str, int, str]:
         raise ValueError("WebSocket URL must include a hostname")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("WebSocket URL must not embed credentials")
-    port = parsed.port or (443 if scheme == "wss" else 80)
+    if parsed.fragment:
+        raise ValueError("WebSocket URL must not include a fragment")
+    if parsed.query:
+        for k, _v in parse_qsl(parsed.query, keep_blank_values=True):
+            if _WS_SECRET_PARAM_RE.search(k):
+                raise ValueError("WebSocket URL must not embed query credentials")
+    try:
+        raw_port = parsed.port
+    except ValueError as exc:
+        raise ValueError("WebSocket port invalid") from exc
+    port = raw_port if raw_port is not None else (443 if scheme == "wss" else 80)
     if not (1 <= port <= 65535):
         raise ValueError("WebSocket port out of range")
     target = parsed.path or "/"
@@ -132,6 +149,8 @@ def decode_frame(
             raise WebSocketError("Fragmented WebSocket control frame")
         if length > 125:
             raise WebSocketError("WebSocket control frame payload exceeds 125 bytes")
+        if opcode == OP_CLOSE and length == 1:
+            raise WebSocketError("Invalid 1-byte WebSocket close payload")
     offset = 2
 
     if length == 126:
@@ -168,6 +187,7 @@ async def read_frame(
     reader: asyncio.StreamReader,
     *,
     max_size: int = DEFAULT_MAX_FRAME_SIZE,
+    require_unmasked: bool = False,
 ) -> WebSocketFrame:
     """Read and decode one RFC 6455 frame from an asyncio StreamReader."""
     head = await reader.readexactly(2)
@@ -177,12 +197,16 @@ async def read_frame(
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
+    if require_unmasked and masked:
+        raise WebSocketError("Server sent masked WebSocket frame")
     length = b1 & 0x7F
     if opcode >= 0x8:
         if not fin:
             raise WebSocketError("Fragmented WebSocket control frame")
         if length > 125:
             raise WebSocketError("WebSocket control frame payload exceeds 125 bytes")
+        if opcode == OP_CLOSE and length == 1:
+            raise WebSocketError("Invalid 1-byte WebSocket close payload")
 
     if length == 126:
         length = struct.unpack("!H", await reader.readexactly(2))[0]
@@ -335,11 +359,11 @@ class AsyncWebSocketClient:
         if resp_headers.get("sec-websocket-accept") != expected_accept:
             raise WebSocketError("Invalid Sec-WebSocket-Accept response header")
 
-    async def _send_raw(self, opcode: int, payload: bytes) -> None:
+    async def _send_raw(self, opcode: int, payload: bytes, *, timeout: float | None = None) -> None:
         if self.closed or self._writer is None:
             raise WebSocketError("WebSocket is closed")
         self._writer.write(encode_frame(opcode, payload, fin=True, mask=True))
-        await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        await asyncio.wait_for(self._writer.drain(), timeout=self.timeout if timeout is None else timeout)
 
     async def send_text(self, text: str) -> None:
         await self._send_raw(OP_TEXT, text.encode("utf-8"))
@@ -350,11 +374,11 @@ class AsyncWebSocketClient:
     async def send_bytes(self, data: bytes) -> None:
         await self._send_raw(OP_BINARY, data)
 
-    async def send_ping(self, payload: bytes = b"") -> None:
-        await self._send_raw(OP_PING, payload[:125])
+    async def send_ping(self, payload: bytes = b"", *, timeout: float | None = None) -> None:
+        await self._send_raw(OP_PING, payload[:125], timeout=timeout)
 
-    async def send_pong(self, payload: bytes = b"") -> None:
-        await self._send_raw(OP_PONG, payload[:125])
+    async def send_pong(self, payload: bytes = b"", *, timeout: float | None = None) -> None:
+        await self._send_raw(OP_PONG, payload[:125], timeout=timeout)
 
     async def recv(self, timeout: float | None = None, *, return_on_pong: bool = False) -> Any:
         """Receive the next complete text/binary message, handling ping/pong/close."""
@@ -367,7 +391,7 @@ class AsyncWebSocketClient:
         total_len = 0
 
         while True:
-            coro = read_frame(self._reader, max_size=self.max_frame_size)
+            coro = read_frame(self._reader, max_size=self.max_frame_size, require_unmasked=True)
             try:
                 if deadline is not None:
                     frame = await asyncio.wait_for(coro, timeout=self._remaining(deadline))
@@ -376,20 +400,35 @@ class AsyncWebSocketClient:
             except (asyncio.IncompleteReadError, ConnectionError):
                 await self._force_close()
                 return None
+            except WebSocketError:
+                await self._force_close()
+                raise
+
+            if frame.masked:
+                await self._force_close()
+                raise WebSocketError("Server sent masked WebSocket frame")
 
             if frame.opcode == OP_PING:
-                await self.send_pong(frame.payload[:125])
+                pong_timeout = self._remaining(deadline) if deadline is not None else self.timeout
+                await self.send_pong(frame.payload[:125], timeout=pong_timeout)
                 continue
             if frame.opcode == OP_PONG:
                 if return_on_pong and message_opcode is None:
                     return PONG_SENTINEL
                 continue
             if frame.opcode == OP_CLOSE:
+                if len(frame.payload) == 1:
+                    await self._force_close()
+                    raise WebSocketError("Invalid 1-byte WebSocket close payload")
                 if len(frame.payload) >= 2:
                     self._close_code = struct.unpack("!H", frame.payload[:2])[0]
                 if not self._closed:
                     try:
-                        await self._send_raw(OP_CLOSE, frame.payload[:2])
+                        close_timeout = self._remaining(deadline) if deadline is not None else self.timeout
+                        await self._send_raw(OP_CLOSE, frame.payload[:2], timeout=close_timeout)
+                    except asyncio.TimeoutError:
+                        await self._force_close()
+                        raise
                     except Exception:
                         pass
                 await self._force_close()

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import copy
 import math
 import os
@@ -577,21 +578,21 @@ async def apply_system_dnd(
             except Exception:
                 pass
 
-    # 2. Standalone omarchy-dnd wrapper if present
+    # 2. Standalone omarchy-dnd wrapper if present (require zero exit status)
     if which("omarchy-dnd"):
         try:
-            await runner("omarchy-dnd", desired, timeout=5, check=False)
+            await runner("omarchy-dnd", desired, timeout=5, check=True)
             return True
         except Exception:
             return False
 
-    # 3. Legacy makoctl fallback
+    # 3. Legacy makoctl fallback (require zero exit status)
     if which("makoctl"):
         args = ("makoctl", "mode", "-a", "do-not-disturb") if flag else (
             "makoctl", "mode", "-r", "do-not-disturb"
         )
         try:
-            await runner(*args, timeout=5, check=False)
+            await runner(*args, timeout=5, check=True)
             return True
         except Exception:
             return False
@@ -625,6 +626,11 @@ class ModeManager:
         self.dnd_applied: bool = False
         self._on_change = on_change
         self._dnd_handler = dnd_handler
+        self._dnd_lock = asyncio.Lock()
+        # Track active automatic-mode inputs so all triggers evaluate through centralized precedence.
+        self._obs_live: bool = False
+        self._meeting_in_sec: float | None = None
+        self._focus_active: bool = False
 
     def update_presets(self, custom_presets: dict[str, dict[str, Any]]) -> None:
         if not isinstance(custom_presets, dict):
@@ -690,22 +696,31 @@ class ModeManager:
         return self.snapshot()
 
     # ------------------------------------------------------------------
-    # Auto-switch rules
+    # Auto-switch rules (always evaluated via centralized precedence)
     # ------------------------------------------------------------------
     def on_obs_state(self, live_or_recording: bool) -> dict[str, Any]:
-        if live_or_recording:
-            return self.set_mode("streaming", auto=True, source="obs")
-        return self.restore_previous_mode(source="obs")
+        self._obs_live = bool(live_or_recording)
+        return self.evaluate_auto_rules(
+            obs_live=self._obs_live,
+            meeting_in_sec=self._meeting_in_sec,
+            focus_active=self._focus_active,
+        )
 
     def on_meeting_proximity(self, seconds_until_start: float | None) -> dict[str, Any]:
-        if seconds_until_start is not None and 0.0 <= seconds_until_start <= MEETING_LEAD_SECONDS:
-            return self.set_mode("meeting", auto=True, source="calendar")
-        return self.restore_previous_mode(source="calendar")
+        self._meeting_in_sec = seconds_until_start
+        return self.evaluate_auto_rules(
+            obs_live=self._obs_live,
+            meeting_in_sec=self._meeting_in_sec,
+            focus_active=self._focus_active,
+        )
 
     def on_focus_state(self, active: bool) -> dict[str, Any]:
-        if active:
-            return self.set_mode("focus", auto=True, source="focus")
-        return self.restore_previous_mode(source="focus")
+        self._focus_active = bool(active)
+        return self.evaluate_auto_rules(
+            obs_live=self._obs_live,
+            meeting_in_sec=self._meeting_in_sec,
+            focus_active=self._focus_active,
+        )
 
     def evaluate_auto_rules(
         self,
@@ -715,29 +730,34 @@ class ModeManager:
         focus_active: bool = False,
     ) -> dict[str, Any]:
         """Evaluate all auto-switch triggers by precedence: OBS > Meeting > Focus."""
-        if obs_live:
+        self._obs_live = bool(obs_live)
+        self._meeting_in_sec = meeting_in_sec
+        self._focus_active = bool(focus_active)
+        if self._obs_live:
             return self.set_mode("streaming", auto=True, source="obs")
-        if meeting_in_sec is not None and 0.0 <= meeting_in_sec <= MEETING_LEAD_SECONDS:
+        if self._meeting_in_sec is not None and 0.0 <= self._meeting_in_sec <= MEETING_LEAD_SECONDS:
             return self.set_mode("meeting", auto=True, source="calendar")
-        if focus_active:
+        if self._focus_active:
             return self.set_mode("focus", auto=True, source="focus")
         if self.auto_active:
             return self.restore_previous_mode()
         return self.snapshot()
 
     async def sync_dnd(self, *, runner=run, which=shutil.which) -> bool:
-        """Apply current mode's DND preference to the desktop notification daemon."""
-        if self._dnd_handler is not None:
-            result = self._dnd_handler(self.dnd_active)
-            if hasattr(result, "__await__"):
-                applied = bool(await result)
-            else:
-                applied = bool(result)
-            self.dnd_applied = applied
-            return applied
-        applied = await apply_system_dnd(self.dnd_active, runner=runner, which=which)
-        self.dnd_applied = bool(applied)
-        return self.dnd_applied
+        """Apply current mode's DND preference to the desktop notification daemon (serialized)."""
+        async with self._dnd_lock:
+            desired = self.dnd_active
+            if self._dnd_handler is not None:
+                result = self._dnd_handler(desired)
+                if hasattr(result, "__await__"):
+                    applied = bool(await result)
+                else:
+                    applied = bool(result)
+                self.dnd_applied = applied
+                return applied
+            applied = await apply_system_dnd(desired, runner=runner, which=which)
+            self.dnd_applied = bool(applied)
+            return self.dnd_applied
 
     def snapshot(self) -> dict[str, Any]:
         preset = copy.deepcopy(self._presets[self.current])

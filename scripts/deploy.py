@@ -17,15 +17,26 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from omapill.deploy_helpers import (  # noqa: E402
+    DEFAULT_KEEP_BACKUPS,
+    LEGACY_BACKUP_RE,
+    MANAGED_BACKUP_RE,
+    ensure_safe_backups_root,
+    is_managed_backup_dir,
+    prune_backups,
+    validate_keep_backups,
+)
+
 ID = "io.github.joemc1470.omapill"
-PLUGIN_REL = f".config/omarchy/plugins/{ID}"
+PLUGINS_PARENT_REL = ".config/omarchy/plugins"
+PLUGIN_REL = f"{PLUGINS_PARENT_REL}/{ID}"
 BACKUPS_REL = ".local/state/omapill/backups"
-DEFAULT_KEEP_BACKUPS = 3
 
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 HOST_ONLY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-MANAGED_BACKUP_RE = re.compile(r"^omapill-backup-\d{8}T\d{6}Z(?:-[A-Za-z0-9]+)?$")
-LEGACY_BACKUP_RE = re.compile(r"^(?:\d{8}T\d{6}Z|\d{10,})$")
 
 RSYNC_EXCLUDES: tuple[str, ...] = (
     ".git",
@@ -60,18 +71,6 @@ def validate_host(raw: str) -> str:
     if not HOST_ONLY_RE.fullmatch(host):
         raise ValueError(f"Invalid target host name: {host!r}")
     return host
-
-
-def validate_keep_backups(value: int | str) -> int:
-    if isinstance(value, bool):
-        raise ValueError("--keep-backups must be an integer >= 1")
-    try:
-        n = int(value)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("--keep-backups must be an integer >= 1") from exc
-    if n < 1:
-        raise ValueError("--keep-backups must be >= 1")
-    return n
 
 
 def parse_hosts(raw: str) -> list[str]:
@@ -124,34 +123,6 @@ def stamp_manifest(manifest_path: Path, git_sha: str, deployed_at: str | None = 
     temp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     os.replace(temp, manifest_path)
     return data
-
-
-def is_managed_backup_dir(path: Path) -> bool:
-    """Return True only for directories created by deploy.py or install.py (never unrelated files)."""
-    if path.is_symlink() or not path.is_dir():
-        return False
-    if MANAGED_BACKUP_RE.fullmatch(path.name):
-        return True
-    if LEGACY_BACKUP_RE.fullmatch(path.name) and (path / "plugin").is_dir() and not (path / "plugin").is_symlink():
-        return True
-    return False
-
-
-def prune_backups(backups_dir: Path, keep: int = DEFAULT_KEEP_BACKUPS) -> list[Path]:
-    """Keep the ``keep`` newest managed backup directories under ``backups_dir`` and remove older ones."""
-    keep_n = validate_keep_backups(keep)
-    if not backups_dir.is_dir() or backups_dir.is_symlink():
-        return []
-    entries = sorted(
-        (p for p in backups_dir.iterdir() if is_managed_backup_dir(p)),
-        key=lambda p: (p.stat().st_mtime_ns, p.name),
-        reverse=True,
-    )
-    removed: list[Path] = []
-    for stale in entries[keep_n:]:
-        shutil.rmtree(stale)
-        removed.append(stale)
-    return removed
 
 
 def build_stage(
@@ -213,11 +184,7 @@ def build_rsync_command(
 
 def _snapshot_plugin_backup(live_dir: Path, backups_dir: Path, stamp: str) -> Path:
     """Snapshot existing live plugin into ``backups_dir/omapill-backup-<stamp>/plugin`` with 0700 perms."""
-    os.umask(0o077)
-    if backups_dir.is_symlink():
-        raise ValueError("Refusing symlink backups directory")
-    backups_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
-    os.chmod(backups_dir, 0o700)
+    ensure_safe_backups_root(backups_dir)
     backup_entry = backups_dir / f"omapill-backup-{stamp}"
     backup_entry.mkdir(mode=0o700, exist_ok=False)
     os.chmod(backup_entry, 0o700)
@@ -227,32 +194,55 @@ def _snapshot_plugin_backup(live_dir: Path, backups_dir: Path, stamp: str) -> Pa
     return backup_entry
 
 
-def _verify_live_manifest(dest: Path, expected_sha: str | None = None) -> None:
+def _verify_live_manifest(
+    dest: Path,
+    expected_sha: str | None = None,
+    expected_version: str | None = None,
+) -> dict[str, Any]:
     manifest = dest / "manifest.json"
     if not manifest.is_file():
         raise RuntimeError("Post-deploy verification failed: manifest.json missing")
     data = json.loads(manifest.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not data.get("version"):
         raise RuntimeError("Post-deploy verification failed: manifest.json invalid")
+    if expected_version and data.get("version") != expected_version:
+        raise RuntimeError(
+            f"Post-deploy version mismatch: got {data.get('version')!r}, expected {expected_version!r}"
+        )
     if expected_sha and data.get("gitSha") != expected_sha:
         raise RuntimeError(f"Post-deploy gitSha mismatch: got {data.get('gitSha')!r}, expected {expected_sha!r}")
+    return data
 
 
 def _remote_post_sync_script(
     *,
     staging_rel: str,
+    prev_rel: str,
     stamp: str,
     validate: bool,
     restart: bool,
     require_reload: bool,
     keep_backups: int,
+    expected_sha: str = "",
+    expected_version: str = "",
 ) -> str:
     keep_n = validate_keep_backups(keep_backups)
     dest_expr = f'"$HOME/{PLUGIN_REL}"'
     staging_expr = f'"$HOME/{staging_rel}"'
-    prev_expr = f'"$HOME/{PLUGIN_REL}.prev.{stamp}"'
+    prev_expr = f'"$HOME/{prev_rel}"'
     backups_expr = f'"$HOME/{BACKUPS_REL}"'
     backup_entry_expr = f'"$HOME/{BACKUPS_REL}/omapill-backup-{stamp}"'
+
+    verify_py = (
+        'python3 -c \''
+        'import json, pathlib, sys; '
+        'p, exp_sha, exp_ver = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]; '
+        'd = json.loads(p.read_text("utf-8")); '
+        'if not isinstance(d, dict) or not d.get("version"): raise SystemExit("manifest invalid"); '
+        'if exp_ver and d.get("version") != exp_ver: raise SystemExit(f"version mismatch: {d.get(\'version\')} != {exp_ver}"); '
+        'if exp_sha and d.get("gitSha") != exp_sha: raise SystemExit(f"gitSha mismatch: {d.get(\'gitSha\')} != {exp_sha}")'
+        '\' "$DEST/manifest.json" "$EXPECTED_SHA" "$EXPECTED_VER"'
+    )
 
     lines = [
         "set -eu",
@@ -262,16 +252,19 @@ def _remote_post_sync_script(
         f"PREV={prev_expr}",
         f"BACKUPS={backups_expr}",
         f"BACKUP_ENTRY={backup_entry_expr}",
+        f"EXPECTED_SHA={shlex.quote(expected_sha)}",
+        f"EXPECTED_VER={shlex.quote(expected_version)}",
+        'MOVED_OLD=0',
         'SWAPPED=0',
         'rollback() {',
-        '  if [ "$SWAPPED" -eq 1 ]; then',
-        '    rm -rf "$DEST" || true',
+        '  if [ "$SWAPPED" -eq 1 ] || [ "$MOVED_OLD" -eq 1 ]; then',
+        '    if [ -e "$DEST" ]; then rm -rf "$DEST" || true; fi',
         '    if [ -d "$PREV" ]; then mv "$PREV" "$DEST" || true; fi',
         '  fi',
         '  rm -rf "$STAGING" || true',
         '}',
         'trap rollback EXIT',
-        # 1. Compile Python bytecode in staging BEFORE touching live.
+        # 1. Compile Python bytecode in hidden staging BEFORE touching live.
         'python3 -c \'import compileall, sys; ok = compileall.compile_dir(sys.argv[1], quiet=1); sys.exit(0 if ok else 1)\' "$STAGING/omapill"',
     ]
 
@@ -286,6 +279,7 @@ def _remote_post_sync_script(
     lines.extend([
         'mkdir -p "$(dirname "$DEST")"',
         'if [ -d "$DEST" ]; then',
+        '  if [ -L "$BACKUPS" ]; then echo "Refusing symlink backups directory" >&2; exit 1; fi',
         '  mkdir -p "$BACKUPS" && chmod 700 "$BACKUPS"',
         '  mkdir -p "$BACKUP_ENTRY" && chmod 700 "$BACKUP_ENTRY"',
         (
@@ -295,85 +289,110 @@ def _remote_post_sync_script(
             '"$DEST" "$BACKUP_ENTRY/plugin"'
         ),
         '  mv "$DEST" "$PREV"',
+        '  MOVED_OLD=1',
         'fi',
-        # 4. Atomic swap staging -> live.
+        # 4. Same-FS swap hidden staging -> live.
         'mv "$STAGING" "$DEST"',
         'SWAPPED=1',
-        # 5. Verify live manifest parses cleanly.
-        'python3 -c \'import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text("utf-8")); '
-        'assert isinstance(d, dict) and d.get("version")\' "$DEST/manifest.json"',
+        # 5. Explicitly verify live manifest version & gitSha (never using assert).
+        verify_py,
     ])
 
-    # 6. Reload shell truthfully (never swallow failure as success; rollback if --require-reload).
+    # 6. Reload shell truthfully; roll back if --require-reload fails, and re-verify live manifest post-reload.
     if restart:
         lines.extend([
-            'RELOAD_OK=0',
+            'RELOAD_STATE="unverified"',
             'RELOAD_NOTE=""',
             'if command -v omarchy-shell >/dev/null 2>&1; then',
             '  if OUT=$(omarchy-shell shell reloadPlugins 2>&1); then',
-            '    RELOAD_OK=1',
+            '    RELOAD_STATE="ok"',
             '  else',
+            '    RELOAD_STATE="failed"',
             '    RELOAD_NOTE="omarchy-shell reloadPlugins failed: ${OUT}"',
             '  fi',
             'elif command -v omarchy-restart-shell >/dev/null 2>&1; then',
             '  if OUT=$(omarchy-restart-shell 2>&1); then',
-            '    RELOAD_OK=1',
+            '    RELOAD_STATE="ok"',
             '  else',
+            '    RELOAD_STATE="failed"',
             '    RELOAD_NOTE="omarchy-restart-shell failed: ${OUT}"',
             '  fi',
             'else',
+            '  RELOAD_STATE="unverified"',
             '  RELOAD_NOTE="no reload command found (omarchy-shell / omarchy-restart-shell)"',
             'fi',
         ])
         if require_reload:
             lines.extend([
-                'if [ "$RELOAD_OK" -ne 1 ]; then',
-                '  echo "OMAPILL_RELOAD=failed:$RELOAD_NOTE" >&2',
+                'if [ "$RELOAD_STATE" != "ok" ]; then',
+                '  echo "OMAPILL_RELOAD=${RELOAD_STATE}:${RELOAD_NOTE}" >&2',
                 '  exit 1',
                 'fi',
             ])
         lines.extend([
-            'if [ "$RELOAD_OK" -eq 1 ]; then',
+            'if [ "$RELOAD_STATE" = "ok" ]; then',
+            '  ' + verify_py,
             '  echo "OMAPILL_RELOAD=ok"',
             'else',
-            '  echo "OMAPILL_RELOAD=failed:$RELOAD_NOTE"',
+            '  echo "OMAPILL_RELOAD=${RELOAD_STATE}:${RELOAD_NOTE}"',
             'fi',
         ])
     else:
         lines.append('echo "OMAPILL_RELOAD=skipped"')
 
-    # 7. Commit: remove previous sibling temp, disarm rollback trap, prune ONLY managed backups.
+    # 7. Commit FIRST: disarm rollback trap BEFORE cleaning prev sibling and pruning backups.
+    # Pruning errors are strictly non-fatal after commit so live is NEVER touched.
     lines.extend([
-        'rm -rf "$PREV" || true',
         'trap - EXIT',
+        'rm -rf "$PREV" || true',
         'if [ -d "$BACKUPS" ] && [ ! -L "$BACKUPS" ]; then',
         (
             '  python3 -c \'import pathlib, re, shutil, sys; '
             'd=pathlib.Path(sys.argv[1]); k=max(1, int(sys.argv[2])); '
             'm1=re.compile(r"^omapill-backup-\\d{8}T\\d{6}Z(?:-[A-Za-z0-9]+)?$"); '
-            'm2=re.compile(r"^(?:\\d{8}T\\d{6}Z|\\d{10,})$"); '
-            'ok=lambda p: (not p.is_symlink()) and p.is_dir() and (bool(m1.fullmatch(p.name)) or (bool(m2.fullmatch(p.name)) and (p / "plugin").is_dir() and not (p / "plugin").is_symlink())); '
+            'm2=re.compile(r"^\\d{10,20}$"); '
+            'ok=lambda p: (not p.is_symlink()) and p.is_dir() and bool(m1.fullmatch(p.name) or m2.fullmatch(p.name)) '
+            'and (p / "plugin").is_dir() and (not (p / "plugin").is_symlink()) '
+            'and (p / "plugin" / "manifest.json").is_file() and (not (p / "plugin" / "manifest.json").is_symlink()); '
             'items=sorted([p for p in d.iterdir() if ok(p)], key=lambda p:(p.stat().st_mtime_ns, p.name), reverse=True); '
             '[shutil.rmtree(p) for p in items[k:]]\' '
-            f'"$BACKUPS" {keep_n}'
+            f'"$BACKUPS" {keep_n} || echo "OMAPILL_PRUNE_WARN=backup prune failed" >&2'
         ),
         'fi',
     ])
     return "\n".join(lines) + "\n"
 
 
-def _parse_remote_reload_status(stdout: str) -> tuple[bool, str]:
+def _parse_remote_reload_status(stdout: str) -> tuple[str, bool, str]:
+    """Return ``(reload_state, reloaded_bool, reload_note)`` from remote script stdout."""
     for line in (stdout or "").splitlines():
         if line.startswith("OMAPILL_RELOAD="):
             payload = line.split("=", 1)[1].strip()
             if payload == "ok":
-                return True, ""
+                return "ok", True, ""
             if payload == "skipped":
-                return False, "skipped (--no-restart)"
+                return "skipped", False, "skipped (--no-restart)"
             if payload.startswith("failed:"):
-                return False, payload[len("failed:"):].strip()[:200]
-            return False, payload[:200]
-    return False, "reload status unknown"
+                return "failed", False, payload[len("failed:"):].strip()[:200]
+            if payload.startswith("unverified:"):
+                return "unverified", False, payload[len("unverified:"):].strip()[:200]
+            return "unverified", False, payload[:200]
+    return "unverified", False, "reload status unknown"
+
+
+def _status_from_reload(
+    reload_state: str,
+    *,
+    restart: bool,
+    allow_headless: bool,
+) -> str:
+    if not restart or reload_state == "ok":
+        return "deployed"
+    if reload_state == "failed":
+        return "reload_failed"
+    if reload_state == "unverified":
+        return "deployed" if allow_headless else "unverified"
+    return "unverified"
 
 
 def deploy_host(
@@ -384,6 +403,7 @@ def deploy_host(
     validate: bool = False,
     restart: bool = True,
     require_reload: bool = False,
+    allow_headless: bool = False,
     keep_backups: int = DEFAULT_KEEP_BACKUPS,
     home: Path | None = None,
     runner=subprocess.run,
@@ -393,15 +413,31 @@ def deploy_host(
     keep_n = validate_keep_backups(keep_backups)
     base_home = home or Path.home()
     stamp = _backup_stamp()
-    staging_rel = f"{PLUGIN_REL}.staging.{stamp}"
+    # Dot-prefixed hidden siblings are explicitly ignored by Omarchy's PluginRegistry.qml
+    # while remaining on the exact same filesystem for instant atomic rename().
+    staging_rel = f"{PLUGINS_PARENT_REL}/.omapill-staging.{stamp}"
+    prev_rel = f"{PLUGINS_PARENT_REL}/.omapill-prev.{stamp}"
 
     rsync_cmd = build_rsync_command(stage_dir, clean_host, dry_run=dry_run, home=base_home, dest_rel=staging_rel)
     commands: list[list[str]] = [rsync_cmd]
 
+    expected_sha: str | None = None
+    expected_version: str | None = None
+    stage_manifest = stage_dir / "manifest.json"
+    if stage_manifest.is_file():
+        try:
+            stage_meta = json.loads(stage_manifest.read_text(encoding="utf-8"))
+            if isinstance(stage_meta, dict):
+                expected_sha = stage_meta.get("gitSha")
+                expected_version = stage_meta.get("version")
+        except (OSError, ValueError):
+            expected_sha = None
+            expected_version = None
+
     if clean_host == "local":
         dest = base_home / PLUGIN_REL
         staging = base_home / staging_rel
-        prev_sibling = base_home / f"{PLUGIN_REL}.prev.{stamp}"
+        prev_sibling = base_home / prev_rel
         backups_dir = base_home / BACKUPS_REL
 
         if dry_run:
@@ -419,25 +455,19 @@ def deploy_host(
                 "commands": commands,
             }
 
-        expected_sha: str | None = None
-        stage_manifest = stage_dir / "manifest.json"
-        if stage_manifest.is_file():
-            try:
-                expected_sha = json.loads(stage_manifest.read_text(encoding="utf-8")).get("gitSha")
-            except (OSError, ValueError):
-                expected_sha = None
-
+        moved_old = False
         swapped = False
         had_existing = dest.exists()
         backup_entry: Path | None = None
         reloaded = False
+        reload_state = "skipped"
         reload_note = ""
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             staging.mkdir(parents=True, exist_ok=True)
             runner(rsync_cmd, check=True)
 
-            # 1. Precompile Python bytecode in staging and check Boolean result.
+            # 1. Precompile Python bytecode in hidden staging and check Boolean result.
             if not compileall.compile_dir(str(staging / "omapill"), quiet=1):
                 raise RuntimeError("Python bytecode compilation failed in staging directory")
 
@@ -449,17 +479,18 @@ def deploy_host(
                 commands.append(val_cmd)
                 runner(val_cmd, check=True)
 
-            # 3. Backup existing live plugin and move live -> sibling prev atomically.
+            # 3. Backup existing live plugin and move live -> hidden sibling prev.
             if had_existing:
                 backup_entry = _snapshot_plugin_backup(dest, backups_dir, stamp)
                 dest.rename(prev_sibling)
+                moved_old = True
 
-            # 4. Atomically swap staging -> live.
+            # 4. Same-FS swap hidden staging -> live.
             staging.rename(dest)
             swapped = True
 
-            # 5. Verify live manifest is intact.
-            _verify_live_manifest(dest, expected_sha=expected_sha)
+            # 5. Verify live manifest is intact and matches expected sha & version.
+            _verify_live_manifest(dest, expected_sha=expected_sha, expected_version=expected_version)
 
             # 6. Reload shell truthfully; roll back if --require-reload fails.
             if restart:
@@ -470,6 +501,7 @@ def deploy_host(
                     reload_cmd = ["omarchy-restart-shell"]
 
                 if reload_cmd is None:
+                    reload_state = "unverified"
                     reload_note = "no reload command found (omarchy-shell / omarchy-restart-shell)"
                     if require_reload:
                         raise RuntimeError(reload_note)
@@ -479,64 +511,94 @@ def deploy_host(
                     rc = getattr(proc, "returncode", 0)
                     if rc == 0:
                         reloaded = True
+                        reload_state = "ok"
+                        # Post-reload verification: confirm live installed manifest still matches expected revision.
+                        _verify_live_manifest(dest, expected_sha=expected_sha, expected_version=expected_version)
                     else:
+                        reload_state = "failed"
                         detail = (getattr(proc, "stderr", "") or getattr(proc, "stdout", "") or f"exit {rc}").strip()[:200]
                         reload_note = f"{reload_cmd[0]} failed: {detail}"
                         if require_reload:
                             raise RuntimeError(reload_note)
             else:
+                reload_state = "skipped"
                 reload_note = "skipped (--no-restart)"
-
-            # 7. Commit: remove sibling temp prev and prune ONLY managed backups.
-            if prev_sibling.exists():
-                shutil.rmtree(prev_sibling)
-            prune_backups(backups_dir, keep=keep_n)
         except Exception:
-            if swapped:
+            if swapped or moved_old:
                 if dest.exists():
                     shutil.rmtree(dest, ignore_errors=True)
                 if prev_sibling.exists():
                     prev_sibling.rename(dest)
-            elif prev_sibling.exists() and not dest.exists():
-                prev_sibling.rename(dest)
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
             raise
 
-        return {
+        # 7. Strictly AFTER transaction commit (outside rollback block): clean hidden prev and prune backups.
+        # Pruning/cleanup errors are non-fatal warnings and can NEVER roll back or touch live.
+        warnings: list[str] = []
+        if prev_sibling.exists():
+            try:
+                shutil.rmtree(prev_sibling)
+            except OSError as exc:
+                warnings.append(f"prev cleanup failed: {exc}")
+        try:
+            prune_backups(backups_dir, keep=keep_n)
+        except Exception as exc:
+            warnings.append(f"backup prune failed: {exc}")
+
+        status = _status_from_reload(reload_state, restart=restart, allow_headless=allow_headless)
+        result: dict[str, Any] = {
             "host": clean_host,
             "dryRun": False,
-            "status": "deployed",
+            "status": status,
             "reloaded": reloaded,
             "reload_note": reload_note,
             "backup": str(backup_entry) if backup_entry else None,
             "commands": commands,
         }
+        if warnings:
+            result["warnings"] = warnings
+        return result
 
     # Remote SSH host: ALWAYS place "--" before destination host.
     mkdir_cmd = ["ssh", "--", clean_host, f"mkdir -p ~/{staging_rel}"]
     post_cmd = ["ssh", "--", clean_host, "sh", "-s"]
     post_script = _remote_post_sync_script(
         staging_rel=staging_rel,
+        prev_rel=prev_rel,
         stamp=stamp,
         validate=validate,
         restart=restart,
         require_reload=require_reload,
         keep_backups=keep_n,
+        expected_sha=expected_sha or "",
+        expected_version=expected_version or "",
     )
     commands = [mkdir_cmd, rsync_cmd, post_cmd]
     reloaded = False
+    reload_state = "skipped"
     reload_note = "dry-run" if dry_run else ""
     if not dry_run:
-        runner(mkdir_cmd, check=True)
-        runner(rsync_cmd, check=True)
-        proc = runner(post_cmd, input=post_script, text=True, capture_output=True, check=True)
-        reloaded, reload_note = _parse_remote_reload_status(getattr(proc, "stdout", "") or "")
+        created_staging = False
+        try:
+            runner(mkdir_cmd, check=True)
+            created_staging = True
+            runner(rsync_cmd, check=True)
+            proc = runner(post_cmd, input=post_script, text=True, capture_output=True, check=True)
+            reload_state, reloaded, reload_note = _parse_remote_reload_status(getattr(proc, "stdout", "") or "")
+        except Exception:
+            if created_staging:
+                try:
+                    runner(["ssh", "--", clean_host, f"rm -rf -- ~/{staging_rel}"], check=False)
+                except Exception:
+                    pass
+            raise
 
+    status = "planned" if dry_run else _status_from_reload(reload_state, restart=restart, allow_headless=allow_headless)
     return {
         "host": clean_host,
         "dryRun": dry_run,
-        "status": "planned" if dry_run else "deployed",
+        "status": status,
         "reloaded": reloaded,
         "reload_note": reload_note,
         "backup": f"~/{BACKUPS_REL}/omapill-backup-{stamp}" if not dry_run else None,
@@ -633,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--validate", action="store_true", help="Run omarchy plugin validate on staged plugin before swap")
     parser.add_argument("--no-restart", "--no-reload", action="store_true", dest="no_restart", help="Skip shell plugin reload / restart")
     parser.add_argument("--require-reload", action="store_true", help="Fail and roll back if shell reload fails or is unavailable")
+    parser.add_argument("--allow-headless", action="store_true", help="Accept deployed status when no shell reload command is installed")
     parser.add_argument("--doctor", action="store_true", help="Compare gitSha across hosts to detect version skew")
     parser.add_argument("--keep-backups", type=_positive_int, default=DEFAULT_KEEP_BACKUPS, help="Number of managed backups to keep (>= 1)")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -669,6 +732,7 @@ def main(argv: list[str] | None = None) -> int:
                 validate=args.validate,
                 restart=not args.no_restart,
                 require_reload=args.require_reload,
+                allow_headless=args.allow_headless,
                 keep_backups=args.keep_backups,
             )
             results.append(res)
@@ -683,6 +747,7 @@ def main(argv: list[str] | None = None) -> int:
                     validate=args.validate,
                     restart=not args.no_restart,
                     require_reload=args.require_reload,
+                    allow_headless=args.allow_headless,
                     keep_backups=args.keep_backups,
                 )
                 results.append(res)
@@ -699,7 +764,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.dry_run:
                 for cmd in res["commands"]:
                     print("  $", " ".join(shlex.quote(c) for c in cmd))
-    return 0
+    all_ok = all(res.get("status") in ("deployed", "planned") for res in results)
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

@@ -48,6 +48,7 @@ class _TargetSpec:
     mask: int
     is_dir: bool
     watched_path: Path | None = None
+    watched_inode: tuple[int, int] | None = None
     filter_name: str | None = None
     wd: int | None = None
 
@@ -169,7 +170,7 @@ class InotifyWatcher:
         wd = self._add_raw_watch(target, target, callback, mask, filter_name=None)
         return wd >= 0
 
-    def _arm_target(self, spec: _TargetSpec) -> bool:
+    def _arm_target(self, spec: _TargetSpec, *, force: bool = False) -> bool:
         """Attach or promote a managed target watch.
 
         - File targets watch their parent directory (filtering events by filename) so atomic
@@ -177,6 +178,7 @@ class InotifyWatcher:
         - Directory targets watch the directory directly once it exists.
         - Missing directories fall back to the nearest existing ancestor and auto-promote
           when child directories appear.
+        - Detects inode replacement (e.g. moved/replaced directories) and re-arms on the new inode.
         """
         if not self.available:
             return False
@@ -190,16 +192,45 @@ class InotifyWatcher:
                 return False
             filter_name = None  # ancestor watch needs create/move events to promote
 
-        if spec.wd is not None and spec.watched_path == watch_dir and spec.filter_name == filter_name:
+        try:
+            st = watch_dir.stat()
+            cur_inode: tuple[int, int] | None = (st.st_dev, st.st_ino)
+        except OSError:
+            return False
+
+        if (
+            not force
+            and spec.wd is not None
+            and spec.watched_path == watch_dir
+            and spec.filter_name == filter_name
+            and spec.watched_inode == cur_inode
+        ):
             return True
+
+        old_wd = spec.wd
+        if old_wd is not None and (force or spec.watched_inode != cur_inode):
+            spec.wd = None
+            spec.watched_path = None
+            spec.watched_inode = None
+            if self._path_to_wd.get(spec.target) == old_wd:
+                self._path_to_wd.pop(spec.target, None)
+            self._drop_path_from_wd(old_wd, spec.target)
 
         wd = self._add_raw_watch(spec.target, watch_dir, spec.callback, spec.mask, filter_name=filter_name)
         if wd < 0:
             return False
         spec.watched_path = watch_dir
+        spec.watched_inode = cur_inode
         spec.filter_name = filter_name
         spec.wd = wd
         return True
+
+    def rebuild_all_watches(self) -> None:
+        """Rebuild all managed target watches (used after IN_Q_OVERFLOW or directory moves)."""
+        if not self.available:
+            return
+        for spec in list(self._targets.values()):
+            self._arm_target(spec, force=True)
 
     def watch_target(
         self,
@@ -254,6 +285,8 @@ class InotifyWatcher:
         return promoted
 
     def _handle_overflow(self) -> None:
+        # Rebuild all managed watches FIRST so any invalidated/replaced inodes are re-armed.
+        self.rebuild_all_watches()
         if self._on_overflow is not None:
             try:
                 self._on_overflow()
@@ -297,14 +330,26 @@ class InotifyWatcher:
                     if spec is not None and spec.wd == wd:
                         spec.wd = None
                         spec.watched_path = None
+                        spec.watched_inode = None
                         rearm_specs.append(spec)
                 for spec in rearm_specs:
-                    self._arm_target(spec)
+                    self._arm_target(spec, force=True)
                 continue
+
+            rebuilt_entries: list[tuple[Path, Callable[[Path, int, str], None], str | None]] = []
+            if mask & (IN_MOVE_SELF | IN_DELETE_SELF):
+                # Watched directory moved away or was removed: rebuild all managed watches on this wd.
+                rebuilt_entries = list(self._wd_to_callbacks.get(wd, ()))
+                for target_path, _cb, _fn in rebuilt_entries:
+                    spec = self._targets.get(target_path)
+                    if spec is not None:
+                        self._arm_target(spec, force=True)
 
             promoted = self._promote_ancestors() if (mask & (IN_CREATE | IN_MOVED_TO)) else []
             fired_specs: set[Path] = set()
-            for target_path, callback, filter_name in list(self._wd_to_callbacks.get(wd, ())):
+            for target_path, callback, filter_name in list(self._wd_to_callbacks.get(wd, ())) + rebuilt_entries:
+                if target_path in fired_specs:
+                    continue
                 if filter_name is not None and name and name != filter_name:
                     continue
                 fired_specs.add(target_path)

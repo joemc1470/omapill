@@ -1,6 +1,5 @@
 import QtQuick
 import QtQuick.Controls as C
-import Quickshell.Io
 import qs.Commons as Commons
 
 // Teleprompter setup: paste, drop a text file, or pick via bridge files.pick RPC.
@@ -23,9 +22,16 @@ Card {
         }
         return s;
     }
+    function applyImportedText(text) {
+        card.draftDirty = true;
+        area.text = String(text || "").slice(0, 50000);
+        card.save();
+    }
     function loadFromUri(uri) {
         const path = decodeFileUri(uri);
-        if (path) loader.path = path;
+        if (path && card.shelf) {
+            card.shelf.act("files.readText", {path: path, target: "teleprompter"});
+        }
     }
     function syncSavedText() {
         if (!area) return;
@@ -42,24 +48,20 @@ Card {
     extras: [
         IconButton {
             icon: "file_open"; size: 26; iconSize: 16; Accessible.name: "Load text file"
-            onClicked: card.shelf.act("files.pick", {multiple: false, target: "teleprompter", filters: ["*.txt", "*.md"]})
+            onClicked: card.shelf.act("files.pick", {multiple: false, target: "teleprompter", filters: ["*.txt", "*.md"], readText: true})
         }
     ]
 
     Connections {
         target: card.service
-        function onActionResult(action, result) {
-            if (action !== "files.pick" || !result || result.target !== "teleprompter") return;
-            const picked = Array.isArray(result.files) && result.files.length ? result.files[0] : (result.file || "");
-            if (picked) card.loadFromUri(picked);
+        function onActionResult(action, result, id) {
+            if (!result || result.target !== "teleprompter") return;
+            if ((action === "files.pick" || action === "files.readText") && typeof result.text === "string") {
+                card.applyImportedText(result.text);
+            }
         }
     }
 
-    FileView {
-        id: loader
-        blockLoading: false
-        onLoaded: { card.draftDirty = true; area.text = loader.text().slice(0, 50000); card.save(); }
-    }
     Timer { id: saveLater; interval: 900; onTriggered: card.save() }
 
     DropArea {

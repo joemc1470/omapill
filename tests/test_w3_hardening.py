@@ -64,9 +64,11 @@ def _make_valid_png(*extra_chunks: tuple[bytes, bytes]) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
 
-    parts = [b"\x89PNG\r\n\x1a\n", chunk(b"IHDR", b"\x00" * 13)]
+    ihdr = struct.pack("!IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+    parts = [b"\x89PNG\r\n\x1a\n", chunk(b"IHDR", ihdr)]
     for ctype, data in extra_chunks:
         parts.append(chunk(ctype, data))
+    parts.append(chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")))
     parts.append(chunk(b"IEND", b""))
     return b"".join(parts)
 
@@ -78,6 +80,9 @@ def _make_valid_jpeg(*extra_segments: tuple[int, bytes]) -> bytes:
     parts.append(b"\xff\xe0" + struct.pack("!H", len(app0_body) + 2) + app0_body)
     for marker, body in extra_segments:
         parts.append(bytes([0xFF, marker]) + struct.pack("!H", len(body) + 2) + body)
+    # Minimal valid SOF0 frame header (1x1, 1 component)
+    sof0_body = b"\x08\x00\x01\x00\x01\x01\x01\x11\x00"
+    parts.append(b"\xff\xc0" + struct.pack("!H", len(sof0_body) + 2) + sof0_body)
     # SOS + minimal entropy bytes + EOI
     parts.append(b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x11\x22\xff\xd9")
     return b"".join(parts)
@@ -218,31 +223,24 @@ class CredentialBoundaryTests(unittest.IsolatedAsyncioTestCase):
             server.server_close()
             thread.join(timeout=2)
 
-        # Non-loopback HTTP with credentials rejected by default; private LAN/Tailscale requires opt-in
+        # Non-loopback HTTP with credentials is ALWAYS strictly rejected (HTTPS-only non-loopback)
         self.assertEqual(validate_http_url("http://127.0.0.1:8123", has_credentials=True), "http://127.0.0.1:8123")
         self.assertEqual(validate_http_url("http://localhost:8123", has_credentials=True), "http://localhost:8123")
         self.assertEqual(validate_http_url("http://[::1]:8123", has_credentials=True), "http://[::1]:8123")
         self.assertEqual(validate_http_url("https://ha.example.com", has_credentials=True), "https://ha.example.com")
 
-        for lan_url in (
+        for non_loopback_http in (
             "http://100.64.0.10:8123",
             "http://192.168.1.50:8123",
             "http://10.0.0.5:8123",
             "http://172.16.0.5:8123",
             "http://homeassistant.local:8123",
             "http://ha.tail.ts.net:8123",
+            "http://8.8.8.8:8123",
+            "http://ha.public-example.com:8123",
         ):
             with self.assertRaises(ValueError):
-                validate_http_url(lan_url, has_credentials=True, allow_insecure_lan=False)
-            self.assertEqual(
-                validate_http_url(lan_url, has_credentials=True, allow_insecure_lan=True),
-                lan_url,
-            )
-
-        # Public internet HTTP with credentials ALWAYS rejected even when allow_insecure_lan=True
-        for pub_url in ("http://8.8.8.8:8123", "http://ha.public-example.com:8123"):
-            with self.assertRaises(ValueError):
-                validate_http_url(pub_url, has_credentials=True, allow_insecure_lan=True)
+                validate_http_url(non_loopback_http, has_credentials=True)
 
         # Calendar rejects non-loopback HTTP
         with self.assertRaises(ValueError):
@@ -285,11 +283,14 @@ class CredentialBoundaryTests(unittest.IsolatedAsyncioTestCase):
                 finally:
                     store.db.close()
 
-        # OBS keyring option
+        # OBS keyring option: never blocks configure() synchronously; resolves off-thread in _resolve_password()
         obs = ObsAdapter()
         with patch("omapill.adapters.obs.lookup_obs_password_from_keyring", return_value="keyring-obs-pw") as lk:
             obs.configure({"obs": True, "obsUrl": "ws://127.0.0.1:4455", "obsUseKeyring": True})
+            lk.assert_not_called()
+            resolved_pw = asyncio.run(obs._resolve_password(obs._config_gen))
             lk.assert_called_once()
+            self.assertEqual(resolved_pw, "keyring-obs-pw")
             self.assertEqual(obs._password, "keyring-obs-pw")
             self.assertNotIn("keyring-obs-pw", json.dumps(obs.snapshot()))
 
@@ -589,10 +590,10 @@ class DeployHardeningTests(unittest.TestCase):
                     self.deploy.deploy_host("local", stage, validate=True, restart=True, require_reload=True, home=home, runner=copy_rsync)
             self.assertEqual((live / "marker.txt").read_text(), "v1-live")
 
-            # 4. Successful deploy snapshots backup (0700) and reports reloaded=False truthfully when shell is stopped
+            # 4. Reload failure reports truthful status="reload_failed" (NOT "deployed") while preserving backup & new files
             with patch.object(self.deploy.shutil, "which", side_effect=lambda x: f"/usr/bin/{x}" if x in ("omarchy", "omarchy-shell") else None):
                 res = self.deploy.deploy_host("local", stage, validate=True, restart=True, require_reload=False, home=home, runner=copy_rsync)
-            self.assertEqual(res["status"], "deployed")
+            self.assertEqual(res["status"], "reload_failed")
             self.assertFalse(res["reloaded"])
             self.assertIn("shell not running", res["reload_note"])
             self.assertIsNotNone(res["backup"])
@@ -601,7 +602,7 @@ class DeployHardeningTests(unittest.TestCase):
             self.assertEqual((backup_path / "plugin" / "marker.txt").read_text(), "v1-live")
             self.assertEqual(json.loads((live / "manifest.json").read_text())["gitSha"], "newsha111111")
 
-            # 5. M-16: keep_backups < 1 rejected everywhere; unrelated files untouched; legacy <ts>/plugin pruned
+            # 5. M-16: keep_backups < 1 rejected everywhere; unrelated files untouched; legacy <ts>/plugin/manifest.json pruned
             with self.assertRaises(ValueError):
                 self.deploy.validate_keep_backups(0)
             with self.assertRaises(ValueError):
@@ -614,6 +615,7 @@ class DeployHardeningTests(unittest.TestCase):
             (bdir / "random-dir").mkdir()
             legacy = bdir / "1700000000000000000"
             (legacy / "plugin").mkdir(parents=True)
+            (legacy / "plugin" / "manifest.json").write_text('{"version":"1.0.0"}')
             os.utime(legacy, (100, 100))
             self.deploy.prune_backups(bdir, keep=1)
             self.assertTrue((bdir / "my-notes.txt").is_file())

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 from .activities import ActivityManager, EXTERNAL_ALLOWED_CLICK_OPS, ModeManager, VALID_MODES
 from .adapters import DictationAdapter, HomelabAdapter, ObsAdapter
 from .adapters.homelab import _format_eta, validate_entity_id, validate_http_url
@@ -22,7 +23,7 @@ from .approvals import Approvals
 from .downloads import Downloads, scan_media_captures
 from .calendar import Calendar, upcoming_meetings
 from .common import (MAX_MESSAGE, CommandError, directory, runtime_dir, private_dir, socket_path, config,
-                     atomic_json, run, safe_url, local_file)
+                     load_config_strict, atomic_json, run, safe_url, local_file)
 from .inotify import InotifyWatcher
 from .storage import Store, SecretStore
 from . import drop_actions, islandfeeds, plexamp, calmodel, shortcut
@@ -67,19 +68,43 @@ SOCKET_ALLOWED_OPS = frozenset({
 _HYPR_WINDOW_EVENTS = frozenset({"openwindow", "closewindow", "activewindow", "movewindow"})
 _SAFE_FILTER_RE = re.compile(r"^[A-Za-z0-9.*_ -]{1,80}$")
 _PULSE_TO_ALERT = {"idle": "none", "purple": "active", "amber": "quota", "red": "urgent"}
-_SECRET_KEY_RE = re.compile(r"(password|passwd|token|secret|api[_-]?key|auth|cookie|credential)", re.IGNORECASE)
-PUBLIC_SETTING_KEYS = frozenset({
-    "transparent", "hover", "welcome", "calendarIds", "screenshotDirectory",
-    "shelfCards", "shelfLayout", "focusMinutes", "breakMinutes", "focusSound",
-    "teleprompterText", "teleprompterWpm",
-    "quickAddShortcut", "alertLeadMinutes", "calendarNotifications", "lastCalendarId", "temperatureUnit",
-    "autoModes", "pinnedPeers",
-    "obs", "obsEnabled", "obsUrl", "obsUseKeyring", "obsAutoMode", "obsMicInput",
-    "homelab", "homelabEnabled", "haUrl", "haUseKeyring", "haAllowInsecureLan",
-    "haPollInterval", "haPrinters", "haLights", "haHealthEntities",
-    "dictation", "dictationEnabled", "dictationAudioMeter", "dictationStateFile",
+_SAFE_PUBLIC_TOOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+PUBLIC_PRINTER_FIELDS = frozenset({
+    "id", "name", "label", "entity", "entityId",
+    "progressEntity", "stateEntity", "etaEntity", "remainingEntity",
+    "bedTempEntity", "nozzleTempEntity",
+})
+PUBLIC_LIGHT_FIELDS = frozenset({
+    "id", "name", "label", "entity", "entityId", "kind", "domain",
+})
+PUBLIC_HEALTH_ENTITY_KEYS = frozenset({"unraid", "opnsense", "tailscale"})
+PUBLIC_URL_SETTING_KEYS = frozenset({"haUrl", "obsUrl", "unraidUrl"})
+PUBLIC_BOOL_SETTING_KEYS = frozenset({
+    "transparent", "hover", "welcome", "focusSound", "calendarNotifications",
+    "autoModes", "obs", "obsEnabled", "obsUseKeyring", "obsAutoMode",
+    "homelab", "homelabEnabled", "haUseKeyring",
+    "dictation", "dictationEnabled", "dictationAudioMeter",
     "blipMessages", "plexamp",
 })
+PUBLIC_INT_SETTING_KEYS = frozenset({
+    "focusMinutes", "breakMinutes", "teleprompterWpm", "alertLeadMinutes",
+})
+PUBLIC_STR_SETTING_KEYS = frozenset({
+    "screenshotDirectory", "quickAddShortcut", "lastCalendarId",
+    "temperatureUnit", "obsMicInput", "dictationStateFile",
+})
+PUBLIC_SETTING_KEYS = (
+    PUBLIC_BOOL_SETTING_KEYS
+    | PUBLIC_INT_SETTING_KEYS
+    | PUBLIC_STR_SETTING_KEYS
+    | PUBLIC_URL_SETTING_KEYS
+    | frozenset({
+        "calendarIds", "shelfCards", "shelfLayout", "shelfSlots", "teleprompterText",
+        "pinnedPeers", "haPollInterval", "haPrinters", "haLights", "haHealthEntities",
+    })
+)
 _ADAPTER_ALIAS_PAIRS = (
     ("obs", "obsEnabled"),
     ("homelab", "homelabEnabled"),
@@ -87,17 +112,126 @@ _ADAPTER_ALIAS_PAIRS = (
 )
 
 
-def _strip_secret_keys(value):
-    """Recursively remove any dict keys matching secret patterns from public snapshots."""
-    if isinstance(value, dict):
-        return {
-            k: _strip_secret_keys(v)
-            for k, v in value.items()
-            if not (isinstance(k, str) and _SECRET_KEY_RE.search(k))
-        }
-    if isinstance(value, list):
-        return [_strip_secret_keys(item) for item in value]
-    return value
+def _clean_public_str(value, max_len: int = 256) -> str:
+    if not isinstance(value, str):
+        return ""
+    return _CONTROL_CHARS_RE.sub("", value).strip()[:max_len]
+
+
+def _sanitize_public_url(value) -> str:
+    """Strip userinfo, query, and fragment from URL settings before publishing to QML."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub("", value).strip()
+    if not cleaned:
+        return ""
+    parsed = urlsplit(cleaned)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if not scheme or not host:
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc = f"{host_fmt}:{port}" if port is not None else host_fmt
+    return urlunsplit((scheme, netloc, parsed.path or "", "", ""))
+
+
+def _sanitize_public_printers(value) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    out: list[dict[str, str]] = []
+    for item in value[:5]:
+        if not isinstance(item, dict):
+            continue
+        clean: dict[str, str] = {}
+        for field in PUBLIC_PRINTER_FIELDS:
+            raw = item.get(field)
+            if isinstance(raw, str):
+                text = _clean_public_str(raw, 160)
+                if text:
+                    clean[field] = text
+        if clean:
+            out.append(clean)
+    return out
+
+
+def _sanitize_public_lights(value) -> list:
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value[:20]:
+        if isinstance(item, str):
+            text = _clean_public_str(item, 160)
+            if text:
+                out.append(text)
+        elif isinstance(item, dict):
+            clean: dict[str, str] = {}
+            for field in PUBLIC_LIGHT_FIELDS:
+                raw = item.get(field)
+                if isinstance(raw, str):
+                    text = _clean_public_str(raw, 160)
+                    if text:
+                        clean[field] = text
+            if clean:
+                out.append(clean)
+    return out
+
+
+def _sanitize_public_health_entities(value) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    out: dict[str, str] = {}
+    for k in PUBLIC_HEALTH_ENTITY_KEYS:
+        raw = value.get(k)
+        if isinstance(raw, str):
+            text = _clean_public_str(raw, 160)
+            if text:
+                out[k] = text
+    return out
+
+
+def _sanitize_public_shelf_layout(value) -> dict[str, list]:
+    if not isinstance(value, dict) or not _valid_shelf_layout(value):
+        return {}
+    out: dict[str, list] = {}
+    for card_id, slot in value.items():
+        if len(slot) == 3:
+            out[card_id] = [int(slot[0]), int(slot[1]), str(slot[2])]
+        else:
+            out[card_id] = [int(slot[0]), int(slot[1])]
+    return out
+
+
+def _sanitize_public_shelf_slots(value) -> list[list]:
+    if not isinstance(value, list):
+        return []
+    out: list[list] = []
+    for slot in value[:len(SHELF_CARDS)]:
+        if not isinstance(slot, (list, tuple)) or len(slot) != 3:
+            continue
+        col, row, size = slot[0], slot[1], slot[2]
+        if (
+            isinstance(col, int) and not isinstance(col, bool) and 0 <= col < GRID_UNIT_COLS
+            and isinstance(row, int) and not isinstance(row, bool) and 0 <= row < GRID_MAX_ROWS
+            and isinstance(size, str) and size in SHELF_SIZES
+        ):
+            w, h = SHELF_SIZES[size]
+            if col + w <= GRID_UNIT_COLS and row + h <= GRID_MAX_ROWS:
+                out.append([col, row, size])
+    return out
+
+
+def _sanitize_public_tool(value) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if _SAFE_PUBLIC_TOOL_RE.fullmatch(cleaned):
+            return cleaned
+    return "action"
 
 
 def _int_in(low, high):
@@ -159,7 +293,7 @@ def _valid_shelf_layout(value):
         else:
             size = SHELF_DEFAULT_SIZE.get(card_id, "m")
         w, h = SHELF_SIZES[size]
-        if col + w > GRID_UNIT_COLS:
+        if col + w > GRID_UNIT_COLS or row + h > GRID_MAX_ROWS:
             return False
         for dr in range(h):
             for dc in range(w):
@@ -196,11 +330,10 @@ SHELF_SETTINGS = {
     "haUrl": _valid_http_url_opt,
     "haToken": lambda v: isinstance(v, str) and len(v) <= 512,
     "haUseKeyring": lambda v: isinstance(v, bool),
-    "haAllowInsecureLan": lambda v: isinstance(v, bool),
     "haPollInterval": lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and 5 <= float(v) <= 300,
     "haPrinters": lambda v: isinstance(v, list) and len(v) <= 5 and all(isinstance(p, dict) for p in v),
     "haLights": lambda v: isinstance(v, list) and len(v) <= 20 and all(isinstance(e, str) and len(e) <= 160 for e in v),
-    "haHealthEntities": lambda v: isinstance(v, dict) and len(v) <= 10 and all(isinstance(k, str) and isinstance(val, str) for k, val in v.items()),
+    "haHealthEntities": lambda v: isinstance(v, dict) and len(v) <= 10 and all(k in PUBLIC_HEALTH_ENTITY_KEYS and isinstance(val, str) for k, val in v.items()),
     "dictationAudioMeter": lambda v: isinstance(v, bool),
     "dictationStateFile": lambda v: isinstance(v, str) and "\x00" not in v and len(v) <= 512,
 }
@@ -327,8 +460,8 @@ class Bridge:
 
     def _normalize_v2_settings(self, settings: dict) -> None:
         settings.setdefault("welcome", False)
-        settings.setdefault("haAllowInsecureLan", False)
         settings.setdefault("obsUseKeyring", False)
+        settings.pop("haAllowInsecureLan", None)
         # Normalize legacy credential aliases so plaintext aliases never survive in settings.
         if "password" in settings:
             legacy_pw = settings.pop("password")
@@ -385,11 +518,60 @@ class Bridge:
             self.dictation.configure({"dictation": False})
 
     def _public_settings(self) -> dict:
-        return {
-            k: _strip_secret_keys(v)
-            for k, v in self.state["settings"].items()
-            if k in PUBLIC_SETTING_KEYS and not _SECRET_KEY_RE.search(k)
-        }
+        """Build public settings strictly from explicit per-field allowlist schemas."""
+        src = self.state["settings"]
+        pub: dict = {}
+        for k, v in src.items():
+            if k not in PUBLIC_SETTING_KEYS:
+                continue
+            if k in PUBLIC_BOOL_SETTING_KEYS:
+                pub[k] = bool(v)
+            elif k in PUBLIC_INT_SETTING_KEYS:
+                if isinstance(v, int) and not isinstance(v, bool):
+                    pub[k] = v
+            elif k == "haPollInterval":
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    pub[k] = float(v)
+            elif k in PUBLIC_STR_SETTING_KEYS:
+                if isinstance(v, str):
+                    pub[k] = _clean_public_str(v, 512)
+            elif k == "teleprompterText":
+                if isinstance(v, str):
+                    pub[k] = v.replace("\x00", "")[:50000]
+            elif k in PUBLIC_URL_SETTING_KEYS:
+                pub[k] = _sanitize_public_url(v)
+            elif k == "calendarIds":
+                if isinstance(v, list):
+                    pub[k] = [_clean_public_str(x, 256) for x in v if isinstance(x, str) and _clean_public_str(x, 256)]
+            elif k == "shelfCards":
+                if isinstance(v, list):
+                    seen = set()
+                    cards = []
+                    for x in v:
+                        if isinstance(x, str) and x in SHELF_CARDS and x not in seen:
+                            seen.add(x)
+                            cards.append(x)
+                    pub[k] = cards
+            elif k == "shelfLayout":
+                if isinstance(v, dict):
+                    pub[k] = _sanitize_public_shelf_layout(v)
+            elif k == "shelfSlots":
+                if isinstance(v, list):
+                    pub[k] = _sanitize_public_shelf_slots(v)
+            elif k == "pinnedPeers":
+                if isinstance(v, list):
+                    pub[k] = [
+                        item.strip()
+                        for item in v[:12]
+                        if isinstance(item, str) and drop_actions.PEER_RE.fullmatch(item.strip())
+                    ]
+            elif k == "haPrinters":
+                pub[k] = _sanitize_public_printers(v)
+            elif k == "haLights":
+                pub[k] = _sanitize_public_lights(v)
+            elif k == "haHealthEntities":
+                pub[k] = _sanitize_public_health_entities(v)
+        return pub
 
     def _activities_snapshot(self, now: float) -> dict:
         raw_items = self.activities.snapshot(now=now)
@@ -542,7 +724,7 @@ class Bridge:
             {
                 "id": a.get("id", ""),
                 "provider": a.get("provider", ""),
-                "tool": str(a.get("tool") or a.get("title") or "")[:64],
+                "tool": _sanitize_public_tool(a.get("tool")),
                 "createdAt": a.get("createdAt", 0.0),
             }
             for a in raw_approvals
@@ -672,13 +854,13 @@ class Bridge:
             raise RuntimeError("Install zenity or kdialog to pick files")
 
         try:
-            out = await run(*cmd, timeout=300, check=True)
+            out = await run(*cmd, timeout=300, check=True, strip_output=False)
         except CommandError as err:
             # zenity/kdialog exit 1 (or 5 on zenity timeout) with no stdout/stderr on normal cancel.
             if err.returncode in (1, 5) and not err.stdout and not err.stderr:
                 return {"cancelled": True, "files": [], "path": "", "file": "", "target": target}
             raise RuntimeError(err.stderr[:200] or f"{cmd[0]} failed (exit {err.returncode})") from None
-        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        lines = [line.rstrip("\r\n") for line in out.splitlines() if line.rstrip("\r\n")]
         if not lines:
             return {"cancelled": True, "files": [], "path": "", "file": "", "target": target}
         paths = [local_file(item) for item in lines[:50]]
@@ -825,6 +1007,17 @@ class Bridge:
             await run("xdg-open", self.store.file(data["id"]))
         elif op == "files.pick":
             return await self._pick_files(data)
+        elif op == "files.readText":
+            raw_path = str(data.get("path") or data.get("file") or "")
+            if not raw_path or "\x00" in raw_path:
+                raise ValueError("A local file path is required")
+            target_tag = str(data.get("target") or "").strip()[:40]
+            file_path = local_file(raw_path)
+            def _read_bounded_text(p: Path) -> str:
+                with p.open("rb") as fh:
+                    return fh.read(200_000).decode("utf-8", errors="replace")[:50000]
+            text = await asyncio.to_thread(_read_bounded_text, file_path)
+            return {"path": str(file_path), "target": target_tag, "text": text}
         elif op == "files.copy":
             await run("wl-copy", "--type", "text/uri-list", data=(self.store.file(data["id"]).as_uri() + "\r\n").encode())
         elif op == "files.copyPaths":
@@ -1086,7 +1279,7 @@ class Bridge:
                 self.plexamp_wakeup.set()
             if key in (
                 "autoModes", "obs", "obsEnabled", "obsUrl", "obsPassword", "obsUseKeyring", "obsAutoMode", "obsMicInput",
-                "homelab", "homelabEnabled", "haUrl", "haToken", "haUseKeyring", "haAllowInsecureLan", "haPollInterval",
+                "homelab", "homelabEnabled", "haUrl", "haToken", "haUseKeyring", "haPollInterval",
                 "haPrinters", "haLights", "haHealthEntities",
                 "dictation", "dictationEnabled", "dictationAudioMeter", "dictationStateFile",
             ):
@@ -1388,10 +1581,21 @@ class Bridge:
         if stale and track.get("ratingKey"):
             try:
                 plex = await asyncio.to_thread(self.plex)
-                next_info["liked"] = (await asyncio.to_thread(plex.rating, track["ratingKey"]) or 0) >= 10
+                if not self.enabled("plexamp") or self._settings_gen != gen:
+                    return False
+                rating = await asyncio.to_thread(plex.rating, track["ratingKey"])
+                if not self.enabled("plexamp") or self._settings_gen != gen:
+                    return False
+                next_info["liked"] = (rating or 0) >= 10
                 if force or server_changed or time.time() - info.get("extrasAt", 0) > 600 or track.get("artistKey") != info.get("artistKey"):
-                    next_info["stations"] = await asyncio.to_thread(plex.stations, track.get("section"), track.get("artistKey"))
-                    next_info["playlists"] = await asyncio.to_thread(plex.playlists)
+                    stations = await asyncio.to_thread(plex.stations, track.get("section"), track.get("artistKey"))
+                    if not self.enabled("plexamp") or self._settings_gen != gen:
+                        return False
+                    playlists = await asyncio.to_thread(plex.playlists)
+                    if not self.enabled("plexamp") or self._settings_gen != gen:
+                        return False
+                    next_info["stations"] = stations
+                    next_info["playlists"] = playlists
                     next_info["extrasAt"] = time.time()
                 next_info["artistKey"], next_info["error"] = track.get("artistKey"), ""
             except Exception as error:
@@ -1401,6 +1605,8 @@ class Bridge:
                         error.close()
                     except Exception:
                         pass
+                if not self.enabled("plexamp") or self._settings_gen != gen:
+                    return False
                 if code == 401:
                     self.plex_token = ""   # re-read after a sign-in change
                 next_info["error"] = "Plex server unavailable" if not isinstance(error, ValueError) else str(error)
@@ -1602,9 +1808,9 @@ class Bridge:
 
                 if full_tick or "settings" in slices:
                     mtime_ns = self._read_settings_mtime_ns()
-                    if not initial and ("settings" in slices or (mtime_ns and mtime_ns != self._settings_mtime_ns)):
-                        disk_cfg = config()
-                        if disk_cfg:
+                    if not initial and ("settings" in slices or mtime_ns != self._settings_mtime_ns):
+                        disk_cfg = load_config_strict()
+                        if disk_cfg is not None:
                             self._settings_mtime_ns = mtime_ns
                             self._settings_gen += 1
                             self.state["settings"] = disk_cfg

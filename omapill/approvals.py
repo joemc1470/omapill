@@ -8,6 +8,15 @@ import uuid
 
 KNOWN_PROVIDERS = frozenset({"Claude", "Codex", "AGY", "Juno", "Izzy"})
 PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,23}$")
+SAFE_TOOL_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,31}$")
+
+
+def sanitize_tool_name(value) -> str:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if SAFE_TOOL_RE.fullmatch(cleaned):
+            return cleaned
+    return ""
 
 
 def validate_provider(provider) -> str:
@@ -32,11 +41,12 @@ class Approvals:
         identity = uuid.uuid4().hex
         now = time.time()
         raw_details = data.get("details")
-        tool_name = ""
+        raw_tool = ""
         if isinstance(raw_details, dict) and isinstance(raw_details.get("tool"), str):
-            tool_name = raw_details["tool"].strip()[:64]
-        elif isinstance(data.get("title"), str):
-            tool_name = data["title"].strip()[:64]
+            raw_tool = raw_details["tool"]
+        elif isinstance(data.get("tool"), str):
+            raw_tool = data["tool"]
+        tool_name = sanitize_tool_name(raw_tool)
         record = {
             "id": identity,
             "provider": provider,

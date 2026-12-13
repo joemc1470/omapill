@@ -20,7 +20,9 @@ Item {
     property string hot: ""
     property string done: ""
     property string pendingOp: ""
+    property string pendingId: ""
     property string pendingKind: ""
+    property string classifyId: ""
     property string errorText: ""
     property bool stripAvailableFromBackend: false
     property var pickingFiles: []      // ALL dropped files waiting for a Taildrop target
@@ -104,12 +106,12 @@ Item {
         if (!busy) {
             urls = list.map(u => String(u));
             stripAvailableFromBackend = false;
-            if (service && urls.length) service.command("drop.classify", {files: urls});
+            classifyId = (service && urls.length) ? String(service.command("drop.classify", {files: urls}) || "") : "";
         }
     }
     function reset() {
-        urls = []; hot = ""; done = ""; pendingOp = ""; pendingKind = "";
-        errorText = ""; stripAvailableFromBackend = false;
+        urls = []; hot = ""; done = ""; pendingOp = ""; pendingId = ""; pendingKind = "";
+        classifyId = ""; errorText = ""; stripAvailableFromBackend = false;
         pickingFiles = []; targetTimedOut = false; targetTimer.stop();
     }
 
@@ -121,11 +123,13 @@ Item {
         if (kind === "tray") {
             pendingOp = "files.add"; pendingKind = "tray";
             holdRequested();
-            service.command("files.add", {files: files});
+            pendingId = String(service.command("files.add", {files: files}) || "");
+            if (!pendingId) { pendingOp = ""; pendingKind = ""; }
         } else if (kind === "copy") {
             pendingOp = "files.copyPaths"; pendingKind = "copy";
             holdRequested();
-            service.command("files.copyPaths", {files: files});
+            pendingId = String(service.command("files.copyPaths", {files: files}) || "");
+            if (!pendingId) { pendingOp = ""; pendingKind = ""; }
         } else if (kind === "taildrop") {
             pickingFiles = files;
             targetTimedOut = false;
@@ -135,7 +139,8 @@ Item {
         } else if (kind === "ocr" || kind === "strip_compress" || kind === "zip" || kind === "slicer") {
             pendingOp = "drop.action"; pendingKind = kind;
             holdRequested();
-            service.command("drop.action", {action: kind, files: files});
+            pendingId = String(service.command("drop.action", {action: kind, files: files}) || "");
+            if (!pendingId) { pendingOp = ""; pendingKind = ""; }
         }
     }
 
@@ -146,29 +151,48 @@ Item {
         done = "";
         pendingOp = "drop.action"; pendingKind = "sent";
         holdRequested();
-        service.command("drop.action", {action: "taildrop", files: pickingFiles, target: targetId});
+        pendingId = String(service.command("drop.action", {action: "taildrop", files: pickingFiles, target: targetId}) || "");
+        if (!pendingId) { pendingOp = ""; pendingKind = ""; }
         pickingFiles = [];
     }
 
     Connections {
         target: root.service
-        function onActionResult(action, result) {
+        function onActionResult(action, result, id) {
+            const reqId = id !== undefined && id !== null ? String(id) : "";
             if (action === "drop.classify" && result && Array.isArray(result.actions)) {
+                if (root.classifyId && reqId !== root.classifyId) return;
+                root.classifyId = "";
                 const stripAct = result.actions.find(a => a && a.id === "image.strip_compress");
                 root.stripAvailableFromBackend = !!(stripAct && stripAct.available);
                 return;
             }
             if (!root.pendingOp || action !== root.pendingOp) return;
+            if (!root.pendingId || reqId !== root.pendingId) return;
             const kind = root.pendingKind;
             root.pendingOp = "";
+            root.pendingId = "";
             root.pendingKind = "";
+            if ((kind === "zip" || kind === "ocr") && result && result.copied === false) {
+                root.done = "";
+                root.errorText = "Clipboard copy failed";
+                root.finished(2400);
+                return;
+            }
             root.errorText = "";
             root.done = kind;
             root.finished(1200);
         }
-        function onActionFailed(action, err) {
+        function onActionFailed(action, err, id) {
+            const reqId = id !== undefined && id !== null ? String(id) : "";
+            if (action === "drop.classify" && root.classifyId && reqId === root.classifyId) {
+                root.classifyId = "";
+                return;
+            }
             if (!root.pendingOp || action !== root.pendingOp) return;
+            if (root.pendingId && reqId !== root.pendingId) return;
             root.pendingOp = "";
+            root.pendingId = "";
             root.pendingKind = "";
             root.done = "";
             root.errorText = err || "Drop action failed";

@@ -2,6 +2,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import subprocess
@@ -10,6 +11,10 @@ import time
 import uuid
 from pathlib import Path
 from .common import directory, private_dir, local_file
+
+_LOG = logging.getLogger(__name__)
+_SECRET_MISS_TTL = 30.0
+_KEYRING_TRANSIENT_HINTS = ("locked", "autolaunch", "timeout", "timed out", "connection", "no such interface", "dbus")
 
 CLIPBOARD_INLINE_MAX = 4096
 CLIPBOARD_BLOB_LIMIT = 50 * 1024 * 1024
@@ -20,14 +25,22 @@ CLIPBOARD_MAX_PAYLOAD = 4 * 1024 * 1024
 class SecretStore:
     """Use the desktop Secret Service with an in-memory cache; never fall back to plaintext secrets."""
 
-    def __init__(self):
-        self._cache: dict[str, str | None] = {}
+    def __init__(self, *, miss_ttl: float = _SECRET_MISS_TTL):
+        # Maps name -> (value_or_None, expiry_monotonic_or_None).
+        # Definite misses expire after miss_ttl; temporary errors/timeouts are NEVER cached.
+        self._cache: dict[str, tuple[str | None, float | None]] = {}
+        self._miss_ttl = max(0.0, float(miss_ttl))
         self._lock = threading.Lock()
 
     def get(self, name):
+        now = time.monotonic()
         with self._lock:
-            if name in self._cache:
-                return self._cache[name]
+            cached = self._cache.get(name)
+            if cached is not None:
+                val, expires_at = cached
+                if expires_at is None or now < expires_at:
+                    return val
+                self._cache.pop(name, None)
         try:
             p = subprocess.run(
                 ["secret-tool", "lookup", "application", "omapill", "name", name],
@@ -35,16 +48,23 @@ class SecretStore:
                 timeout=10,
             )
         except (OSError, subprocess.SubprocessError):
-            with self._lock:
-                self._cache[name] = None
+            # Temporary failure/timeout: do NOT cache so subsequent retries recover once keyring unlocks.
             return None
         if p.returncode != 0:
-            with self._lock:
-                self._cache[name] = None
+            raw_err = getattr(p, "stderr", b"")
+            err_text = (
+                raw_err.decode("utf-8", errors="replace")
+                if isinstance(raw_err, (bytes, bytearray))
+                else str(raw_err or "")
+            ).strip().lower()
+            is_transient = (p.returncode != 1) or any(hint in err_text for hint in _KEYRING_TRANSIENT_HINTS)
+            if not is_transient and self._miss_ttl > 0.0:
+                with self._lock:
+                    self._cache[name] = (None, time.monotonic() + self._miss_ttl)
             return None
         value = p.stdout.decode().strip()
         with self._lock:
-            self._cache[name] = value
+            self._cache[name] = (value, None)
         return value
 
     def put(self, name, value):
@@ -57,7 +77,7 @@ class SecretStore:
         if p.returncode:
             raise RuntimeError("Unlock your desktop keyring to save OmaPill secrets")
         with self._lock:
-            self._cache[name] = value
+            self._cache[name] = (value, None)
 
     def delete(self, name):
         subprocess.run(
@@ -244,21 +264,48 @@ class Store:
         return key, decrypted
 
     def apply_loaded_pins(self, key: bytes, decrypted: list[tuple[dict, bytes]]) -> None:
-        """Merge decrypted pin records into in-memory history on the owning thread (zero disk blobs)."""
+        """Merge decrypted pin records into in-memory history on the owning thread (zero disk blobs).
+
+        If a freshly captured unpinned item overlaps a loaded pin ID, it is merged into
+        the pinned record and any plaintext blob (including orphaned blobs left by prior
+        versions) is purged from disk.
+        """
         self.key = key
-        existing_ids = {e["id"] for e in self.history}
-        loaded = []
+        existing_by_id = {e["id"]: e for e in self.history}
+        loaded_ids: set[str] = set()
+        obsolete_blobs: set[str] = set()
+        merged_loaded: list[dict] = []
+
         for meta, raw in decrypted:
             identity = meta["id"]
+            loaded_ids.add(identity)
             self._pin_payloads[identity] = raw
-            if identity in existing_ids:
-                continue
-            loaded.append(meta)
-        if loaded:
-            pins = [e for e in self.history if e["pinned"]] + loaded
-            recent = [e for e in self.history if not e["pinned"]][:100]
-            self.history = pins + recent
-        self.clipboard_error = ""
+            self._inline_payloads.pop(identity, None)
+            # Track both any overlapping captured blobHash AND any legacy plaintext blob matching this pin payload.
+            obsolete_blobs.add(hashlib.sha256(raw).hexdigest())
+            overlap = existing_by_id.get(identity)
+            merged_entry = dict(meta)
+            merged_entry["pinned"] = True
+            merged_entry["blobHash"] = ""
+            if overlap is not None:
+                if overlap.get("blobHash"):
+                    obsolete_blobs.add(overlap["blobHash"])
+                merged_entry["ts"] = max(float(merged_entry.get("ts") or 0.0), float(overlap.get("ts") or 0.0))
+            merged_loaded.append(merged_entry)
+
+        existing_pins = [e for e in self.history if e["pinned"] and e["id"] not in loaded_ids]
+        recent = [e for e in self.history if not e["pinned"] and e["id"] not in loaded_ids][:100]
+        self.history = existing_pins + merged_loaded + recent
+
+        cleanup_errors: list[str] = []
+        for blob_hash in obsolete_blobs:
+            err = self._unlink_blob_if_unused(blob_hash, raise_on_error=False)
+            if err:
+                cleanup_errors.append(err)
+
+        self.clipboard_error = (
+            f"Plaintext blob cleanup failed: {cleanup_errors[0]}" if cleanup_errors else ""
+        )
         self._pins_loaded = True
 
     def load_pins(self):
@@ -387,24 +434,34 @@ class Store:
         entry, raw = self.clip_bytes(identity)
         return {**entry, "data": base64.b64encode(raw).decode()}
 
-    def _unlink_blob_if_unused(self, blob_hash: str) -> None:
+    def _unlink_blob_if_unused(self, blob_hash: str, *, raise_on_error: bool = False) -> str | None:
         if not blob_hash:
-            return
+            return None
         still_used = {
             e.get("blobHash")
             for e in self.history
             if not e.get("pinned") and e.get("blobHash")
         }
-        if blob_hash not in still_used:
-            try:
-                (self.blob_dir / blob_hash).unlink(missing_ok=True)
-            except OSError:
-                pass
+        if blob_hash in still_used:
+            return None
+        target = self.blob_dir / blob_hash
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            _LOG.warning("Failed to unlink obsolete clipboard blob %s: %s", blob_hash, exc)
+            self.clipboard_error = f"Plaintext blob cleanup failed: {exc}"
+            if raise_on_error:
+                raise RuntimeError(f"Failed to remove plaintext clipboard blob: {exc}") from exc
+            return str(exc)
+        return None
 
     def pin(self, identity, pinned):
         entry, raw = self.clip_bytes(identity)
         if pinned:
             old_blob = entry.get("blobHash") or ""
+            payload_blob_hash = hashlib.sha256(raw).hexdigest()
             payload = {**entry, "pinned": True, "blobHash": "", "data": base64.b64encode(raw).decode()}
             nonce = os.urandom(12)
             encrypted = nonce + self.cipher().encrypt(nonce, json.dumps(payload).encode(), identity.encode())
@@ -414,14 +471,33 @@ class Store:
             entry["blobHash"] = ""
             self._pin_payloads[identity] = bytes(raw)
             self._inline_payloads.pop(identity, None)
-            self._unlink_blob_if_unused(old_blob)
+            self._unlink_blob_if_unused(old_blob, raise_on_error=True)
+            if payload_blob_hash != old_blob:
+                self._unlink_blob_if_unused(payload_blob_hash, raise_on_error=True)
         else:
-            with self.db:
-                self.db.execute("DELETE FROM pins WHERE id=?", (identity,))
+            # Non-destructive unpin: prepare and verify replacement storage FIRST before
+            # deleting the encrypted SQLite pin row or releasing the in-memory pin payload.
+            needs_blob = entry["mime"].startswith("image/") or len(raw) > CLIPBOARD_INLINE_MAX
+            blob_hash = ""
+            if needs_blob:
+                blob_hash = self._write_blob(raw)
+                target = self.blob_dir / blob_hash
+                if not target.is_file() or target.stat().st_size != len(raw):
+                    raise OSError("Failed to verify replacement clipboard blob before unpin")
+            try:
+                with self.db:
+                    self.db.execute("DELETE FROM pins WHERE id=?", (identity,))
+            except Exception:
+                if blob_hash:
+                    self._unlink_blob_if_unused(blob_hash, raise_on_error=False)
+                raise
             entry["pinned"] = False
-            self._pin_payloads.pop(identity, None)
-            blob_hash = self._store_payload(identity, entry["mime"], raw)
             entry["blobHash"] = blob_hash
+            if not needs_blob:
+                self._inline_payloads[identity] = bytes(raw)
+            else:
+                self._inline_payloads.pop(identity, None)
+            self._pin_payloads.pop(identity, None)
             if blob_hash:
                 self._enforce_blob_cap(protected_hashes={blob_hash})
 

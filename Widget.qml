@@ -227,6 +227,19 @@ BarWidget {
             }
         }
         function onCloseRequested() { root.close(); }
+        function onActionResult(action, result, id) {
+            if (action !== "activity.click" || !result || typeof result !== "object") return;
+            if (!root.focusedScreen) return;
+            const nav = String(result.action || "");
+            if (nav === "shelf.open") {
+                root.show(true, String(result.card || ""));
+            } else if (nav === "homelab.open") {
+                root.show(true, "homelab");
+            } else if (nav === "dictation.toggle") {
+                if (root.expanded) root.close();
+                else root.show(true, "");
+            }
+        }
     }
 
     // ---- live activity triggers ------------------------------------------------------

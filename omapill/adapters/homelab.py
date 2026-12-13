@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from dataclasses import dataclass
 import ipaddress
 import json
 import re
@@ -10,7 +11,7 @@ import ssl
 import subprocess
 import urllib.request
 from typing import Any, Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlparse
 from urllib.request import Request
 
 from ..activities import ActivityManager
@@ -29,12 +30,14 @@ ERROR_STATES = frozenset({
 })
 
 
-_PRIVATE_NETS = (
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("100.64.0.0/10"),  # Tailscale CGNAT
-)
+_STALE_REQUEST = object()
+
+
+@dataclass(frozen=True)
+class _HaRequestConfig:
+    url: str
+    token: str
+    gen: int
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -57,29 +60,16 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _is_lan_or_tailscale_host(host: str) -> bool:
-    low = host.strip().lower().rstrip(".")
-    if _is_loopback_host(low):
-        return True
-    if low.endswith(".local") or low.endswith(".ts.net"):
-        return True
-    try:
-        ip = ipaddress.ip_address(low)
-    except ValueError:
-        return False
-    return any(ip in net for net in _PRIVATE_NETS)
-
-
 def validate_http_url(
     url: str,
     *,
     has_credentials: bool = False,
-    allow_insecure_lan: bool = False,
 ) -> str:
-    """Validate an ``http://`` or ``https://`` URL with no embedded credentials.
+    """Validate an ``http://`` or ``https://`` URL with no embedded credentials or query/fragment.
 
-    When ``has_credentials=True``, plain ``http://`` is restricted to loopback hosts
-    (or RFC1918/Tailscale/`.local`/`.ts.net` hosts ONLY when ``allow_insecure_lan=True``).
+    When ``has_credentials=True``, plain ``http://`` is strictly restricted to loopback hosts
+    (``localhost``, ``127.0.0.1``/loopback IPv4, ``::1``). All non-loopback authenticated hosts
+    MUST use ``https://``.
     """
     if not isinstance(url, str) or not url.strip():
         raise ValueError("Home Assistant URL is required")
@@ -93,18 +83,18 @@ def validate_http_url(
     host = parsed.hostname
     if not host:
         raise ValueError("Home Assistant URL must include a hostname")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Home Assistant URL has an invalid port") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("Home Assistant URL port out of range")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Home Assistant URL must not embed credentials")
-    if has_credentials and scheme == "http":
-        if _is_loopback_host(host):
-            pass
-        elif allow_insecure_lan and _is_lan_or_tailscale_host(host):
-            pass
-        else:
-            raise ValueError(
-                "Authenticated non-loopback Home Assistant URL requires https:// "
-                "(or set haAllowInsecureLan=true for private LAN/Tailscale hosts)"
-            )
+    if parsed.query or parsed.fragment:
+        raise ValueError("Home Assistant URL must not include query or fragment components")
+    if has_credentials and scheme == "http" and not _is_loopback_host(host):
+        raise ValueError("Authenticated non-loopback Home Assistant URL requires https://")
     return cleaned
 
 
@@ -378,7 +368,8 @@ class HomelabAdapter:
         self._enabled: bool = False
         self._url: str = ""
         self._token: str = ""
-        self._allow_insecure_lan: bool = False
+        self._use_keyring: bool = True
+        self._token_loaded: bool = False
         self._poll_interval: float = DEFAULT_POLL_INTERVAL
         self._configured_printers: list[dict[str, Any]] = []
         self._configured_lights: list[str] = []
@@ -408,18 +399,15 @@ class HomelabAdapter:
         if not isinstance(settings, dict):
             raise ValueError("Homelab settings must be a dict")
         enabled = bool(settings.get("homelab", settings.get("homelabEnabled", settings.get("enabled", False))))
-        allow_insecure_lan = bool(settings.get("haAllowInsecureLan", False))
         raw_url = str(settings.get("haUrl", settings.get("url", "")) or "").strip()
         token = str(settings.get("haToken", settings.get("token", "")) or "").strip()
-        if not token and enabled and settings.get("haUseKeyring", True):
-            token = lookup_ha_token_from_keyring()
+        use_keyring = bool(settings.get("haUseKeyring", True))
 
         if enabled or raw_url:
             if raw_url:
                 raw_url = validate_http_url(
                     raw_url,
                     has_credentials=bool(token),
-                    allow_insecure_lan=allow_insecure_lan,
                 )
             elif enabled:
                 raise ValueError("haUrl is required when homelab adapter is enabled")
@@ -438,7 +426,8 @@ class HomelabAdapter:
         self._enabled = enabled
         self._url = raw_url
         self._token = token
-        self._allow_insecure_lan = allow_insecure_lan
+        self._use_keyring = use_keyring
+        self._token_loaded = bool(token)
         self._poll_interval = poll_interval
         self._configured_printers = list(printers)[:MAX_PRINTERS] if isinstance(printers, list) else []
         self._configured_lights = [str(x) for x in lights if isinstance(x, str)][:20] if isinstance(lights, list) else []
@@ -464,25 +453,50 @@ class HomelabAdapter:
         """Return public homelab state (never exposes HA token)."""
         return copy.deepcopy(self.state)
 
-    def _default_http_request(
+    async def _capture_request_config(self) -> _HaRequestConfig | None:
+        """Capture an immutable request snapshot before dispatching any worker.
+
+        Keyring lookup (if enabled and no inline token is set) runs off the event loop
+        and is guarded by ``_config_gen``.
+        """
+        if not self._enabled:
+            raise ValueError("Homelab integration is disabled")
+        gen = self._config_gen
+        url = self._url
+        token = self._token
+        use_keyring = self._use_keyring
+        token_loaded = self._token_loaded
+
+        if not token and use_keyring and not token_loaded:
+            looked_up = await asyncio.to_thread(lookup_ha_token_from_keyring)
+            if not self._enabled or self._config_gen != gen:
+                return None
+            if looked_up:
+                token = looked_up
+                self._token = looked_up
+                self._token_loaded = True
+        validate_http_url(url, has_credentials=bool(token))
+        if not self._enabled or self._config_gen != gen:
+            return None
+        return _HaRequestConfig(url=url, token=token, gen=gen)
+
+    def _http_request_with_config(
         self,
+        cfg: _HaRequestConfig,
         method: str,
         path: str,
-        token: str,
         body: dict[str, Any] | None = None,
     ) -> Any:
-        url = self._url + path
-        validate_http_url(
-            url,
-            has_credentials=bool(token),
-            allow_insecure_lan=self._allow_insecure_lan,
-        )
+        if not self._enabled or self._config_gen != cfg.gen:
+            return _STALE_REQUEST
+        url = cfg.url + path
+        validate_http_url(url, has_credentials=bool(cfg.token))
         headers = {
             "Accept": "application/json",
             "User-Agent": "OmaPill/2.0",
         }
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
+        if cfg.token:
+            headers["Authorization"] = f"Bearer {cfg.token}"
         data = None
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -492,9 +506,35 @@ class HomelabAdapter:
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
             _NoRedirects(),
         )
+        # Re-check generation immediately before opening the network connection.
+        if not self._enabled or self._config_gen != cfg.gen:
+            return _STALE_REQUEST
         with opener.open(req, timeout=8) as resp:
             raw = resp.read(4 * 1024 * 1024)
             return json.loads(raw.decode("utf-8")) if raw else {}
+
+    def _run_request_worker(
+        self,
+        cfg: _HaRequestConfig,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+    ) -> Any:
+        if not self._enabled or self._config_gen != cfg.gen:
+            return _STALE_REQUEST
+        if self._http_fetch == self._default_http_request:
+            return self._http_request_with_config(cfg, method, path, body)
+        return self._http_fetch(method, path, cfg.token, body)
+
+    def _default_http_request(
+        self,
+        method: str,
+        path: str,
+        token: str,
+        body: dict[str, Any] | None = None,
+    ) -> Any:
+        cfg = _HaRequestConfig(url=self._url, token=token, gen=self._config_gen)
+        return self._http_request_with_config(cfg, method, path, body)
 
     def apply_states(self, states: list[dict[str, Any]]) -> dict[str, Any]:
         """Parse raw HA states, update snapshot, and sync printer Live Activities."""
@@ -556,12 +596,11 @@ class HomelabAdapter:
                 self.activities.clear_activity(existing["id"], trusted=True)
 
     async def poll_once(self) -> dict[str, Any]:
-        if not self._enabled:
-            raise ValueError("Homelab integration is disabled")
-        gen = self._config_gen
-        token = self._token
-        states = await asyncio.to_thread(self._http_fetch, "GET", "/api/states", token, None)
-        if not self._enabled or self._config_gen != gen:
+        cfg = await self._capture_request_config()
+        if cfg is None:
+            return self.snapshot()
+        states = await asyncio.to_thread(self._run_request_worker, cfg, "GET", "/api/states", None)
+        if states is _STALE_REQUEST or not self._enabled or self._config_gen != cfg.gen:
             return self.snapshot()
         if not isinstance(states, list):
             raise ValueError("Unexpected Home Assistant /api/states response")
@@ -586,8 +625,13 @@ class HomelabAdapter:
             for k, v in extra.items():
                 if isinstance(k, str) and k != "entity_id":
                     payload[k] = v
+        cfg = await self._capture_request_config()
+        if cfg is None:
+            raise ValueError("Homelab configuration changed during request")
         path = f"/api/services/{domain}/{service}"
-        await asyncio.to_thread(self._http_fetch, "POST", path, self._token, payload)
+        res = await asyncio.to_thread(self._run_request_worker, cfg, "POST", path, payload)
+        if res is _STALE_REQUEST or not self._enabled or self._config_gen != cfg.gen:
+            raise ValueError("Homelab configuration changed during request")
         return {"status": "ok", "domain": domain, "service": service, "entity_id": clean_entity}
 
     async def toggle_light(self, entity_id: str) -> dict[str, Any]:

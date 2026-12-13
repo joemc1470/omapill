@@ -2,6 +2,7 @@
 """Install a local checkout with a timestamped rollback copy."""
 import argparse
 import compileall
+import datetime
 import json
 import os
 import shutil
@@ -11,8 +12,17 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from omapill.deploy_helpers import (  # noqa: E402
+    DEFAULT_KEEP_BACKUPS as MAX_BACKUPS,
+    ensure_safe_backups_root,
+    is_managed_backup_dir,
+    prune_backups,
+)
+
 ID = "io.github.joemc1470.omapill"
-MAX_BACKUPS = 3
 
 
 def shell_call(*args):
@@ -38,26 +48,6 @@ def validate_staged_qml(stage):
     missing = sorted(name for name in required if not (stage / name).is_file())
     if missing:
         raise RuntimeError("Missing staged QML: " + ", ".join(missing))
-
-
-def prune_backups(backups_dir: Path, keep: int = MAX_BACKUPS) -> list[Path]:
-    """Prune old rollback directories so only the ``keep`` most recent backups remain."""
-    keep_n = max(1, int(keep))
-    if not backups_dir.is_dir():
-        return []
-    entries = sorted(
-        backups_dir.iterdir(),
-        key=lambda p: (p.stat().st_mtime_ns, p.name),
-        reverse=True,
-    )
-    removed = []
-    for stale in entries[keep_n:]:
-        if stale.is_dir() and not stale.is_symlink():
-            shutil.rmtree(stale)
-        else:
-            stale.unlink(missing_ok=True)
-        removed.append(stale)
-    return removed
 
 
 def icon_font_installed():
@@ -88,43 +78,72 @@ def main():
     os.environ.setdefault("XDG_RUNTIME_DIR", "/run/user/" + str(os.getuid()))
     dest = Path.home() / ".config/omarchy/plugins" / ID
     backups_parent = Path.home() / ".local/state/omapill/backups"
-    backup_root = backups_parent / str(time.time_ns())
-    backup_root.mkdir(parents=True, mode=0o700)
+    ensure_safe_backups_root(backups_parent)
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + os.urandom(3).hex()
+    backup_root = backups_parent / f"omapill-backup-{stamp}"
+    backup_root.mkdir(mode=0o700, exist_ok=False)
+    os.chmod(backup_root, 0o700)
     shell = Path.home() / ".config/omarchy/shell.json"
     if shell.exists():
         shutil.copy2(shell, backup_root / "shell.json")
     if ROOT != dest.resolve():
-        stage = backup_root / "staged-plugin"
-        stage.mkdir()
-        # Every QML file ships (cards, island modes, components), plus the bridge and docs.
-        # Dev/preview artifacts and *.bak* files are excluded cleanly.
-        names = (
-            sorted(p.name for p in ROOT.glob("*.qml") if ".bak" not in p.name)
-            + ["manifest.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
-               "omapill", "bin", "browser", "scripts", "docs"]
-        )
-        ignore = shutil.ignore_patterns(
-            "__pycache__", "*.pyc", ".DS_Store", "._*", "*.bak*", "preview.png", "preview",
-        )
-        for name in names:
-            source = ROOT / name
-            if not source.exists():
-                continue
-            if source.is_dir():
-                shutil.copytree(source, stage / name, ignore=ignore)
-            else:
-                shutil.copy2(source, stage / name)
-        validate_staged_qml(stage)
-        subprocess.run(["omarchy", "plugin", "validate", str(stage)], check=True)
-        if dest.exists():
-            dest.rename(backup_root / "plugin")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        stage.rename(dest)
-    subprocess.run(["omarchy", "plugin", "validate", str(dest)], check=True)
-    # Precompile bytecode for faster bridge, Claude hook, and native-host starts.
-    if (dest / "omapill").is_dir():
-        compileall.compile_dir(str(dest / "omapill"), quiet=1)
-    prune_backups(backups_parent, keep=MAX_BACKUPS)
+        # Hidden dot-prefixed sibling is ignored by PluginRegistry.qml and stays on the same filesystem.
+        stage = dest.parent / f".omapill-staging.{stamp}"
+        prev_sibling = dest.parent / f".omapill-prev.{stamp}"
+        stage.mkdir(mode=0o700)
+        moved_old = False
+        swapped = False
+        try:
+            # Every QML file ships (cards, island modes, components), plus the bridge and docs.
+            # Dev/preview artifacts and *.bak* files are excluded cleanly.
+            names = (
+                sorted(p.name for p in ROOT.glob("*.qml") if ".bak" not in p.name)
+                + ["manifest.json", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md",
+                   "omapill", "bin", "browser", "scripts", "docs"]
+            )
+            ignore = shutil.ignore_patterns(
+                "__pycache__", "*.pyc", ".DS_Store", "._*", "*.bak*", "preview.png", "preview",
+            )
+            for name in names:
+                source = ROOT / name
+                if not source.exists():
+                    continue
+                if source.is_dir():
+                    shutil.copytree(source, stage / name, ignore=ignore)
+                else:
+                    shutil.copy2(source, stage / name)
+            validate_staged_qml(stage)
+            if (stage / "omapill").is_dir() and not compileall.compile_dir(str(stage / "omapill"), quiet=1):
+                raise RuntimeError("Python bytecode compilation failed in staging directory")
+            subprocess.run(["omarchy", "plugin", "validate", str(stage)], check=True)
+            if dest.exists():
+                shutil.copytree(dest, backup_root / "plugin", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+                dest.rename(prev_sibling)
+                moved_old = True
+            stage.rename(dest)
+            swapped = True
+            subprocess.run(["omarchy", "plugin", "validate", str(dest)], check=True)
+        except Exception:
+            if swapped or moved_old:
+                if dest.exists():
+                    shutil.rmtree(dest, ignore_errors=True)
+                if prev_sibling.exists():
+                    prev_sibling.rename(dest)
+            if stage.exists():
+                shutil.rmtree(stage, ignore_errors=True)
+            raise
+        if prev_sibling.exists():
+            shutil.rmtree(prev_sibling, ignore_errors=True)
+    else:
+        subprocess.run(["omarchy", "plugin", "validate", str(dest)], check=True)
+        if (dest / "omapill").is_dir() and not compileall.compile_dir(str(dest / "omapill"), quiet=1):
+            raise RuntimeError("Python bytecode compilation failed in plugin directory")
+    # Prune managed backups strictly AFTER installation and verification succeed.
+    try:
+        prune_backups(backups_parent, keep=MAX_BACKUPS)
+    except Exception as exc:
+        print(f"Warning: backup pruning failed: {exc}", file=sys.stderr)
     # Existing layout entries already enable all of this plugin's kinds.
     # Avoid redundant enable/rescan operations: large plugin collections can reload slowly.
     value = json.loads(shell.read_text()) if shell.exists() else {}

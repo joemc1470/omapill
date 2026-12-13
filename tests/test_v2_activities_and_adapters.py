@@ -221,14 +221,14 @@ class ModeManagerTests(unittest.IsolatedAsyncioTestCase):
             True, runner=runner, which=lambda name: "/usr/bin/omarchy-dnd" if name == "omarchy-dnd" else None
         )
         self.assertTrue(ok)
-        runner.assert_awaited_once_with("omarchy-dnd", "on", timeout=5, check=False)
+        runner.assert_awaited_once_with("omarchy-dnd", "on", timeout=5, check=True)
 
         runner.reset_mock()
         ok = await apply_system_dnd(
             False, runner=runner, which=lambda name: "/usr/bin/makoctl" if name == "makoctl" else None
         )
         self.assertTrue(ok)
-        runner.assert_awaited_once_with("makoctl", "mode", "-r", "do-not-disturb", timeout=5, check=False)
+        runner.assert_awaited_once_with("makoctl", "mode", "-r", "do-not-disturb", timeout=5, check=True)
 
         runner.reset_mock()
         ok = await apply_system_dnd(True, runner=runner, which=lambda _name: None)
@@ -462,13 +462,12 @@ class HomelabAdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
 
-        # Configure enabled with token over Tailscale HTTP (requires explicit haAllowInsecureLan=True)
+        # Configure enabled with token over HTTPS (authenticated non-loopback HTTP is strictly rejected)
         ha.configure({
             "homelab": True,
-            "haUrl": "http://100.64.0.10:8123",
+            "haUrl": "https://100.64.0.10:8123",
             "haToken": "ha-secret-token-xyz",
             "haUseKeyring": False,
-            "haAllowInsecureLan": True,
         })
         self.assertNotIn("ha-secret-token-xyz", json.dumps(ha.snapshot()))
 
@@ -647,17 +646,18 @@ class DropActionsTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(zf.read("a.txt"), b"alpha")
             self.assertEqual(zf.read("a-1.txt"), b"gamma")
 
-        # Pure-stdlib PNG metadata stripper removes eXIf & tEXt chunks
+        # Pure-stdlib PNG metadata stripper removes eXIf & tEXt chunks from a valid PNG
+        import zlib
         def _png_chunk(ctype: bytes, data: bytes) -> bytes:
-            import zlib
             crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
             return struct.pack("!I", len(data)) + ctype + data + struct.pack("!I", crc)
 
         fake_png = (
             b"\x89PNG\r\n\x1a\n"
-            + _png_chunk(b"IHDR", b"\x00" * 13)
+            + _png_chunk(b"IHDR", struct.pack("!IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
             + _png_chunk(b"eXIf", b"GPS-SECRET-DATA")
             + _png_chunk(b"tEXt", b"Author\x00Joe")
+            + _png_chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00"))
             + _png_chunk(b"IEND", b"")
         )
         png_path = self.dir / "shot.png"
@@ -689,7 +689,7 @@ class DropActionsTests(unittest.IsolatedAsyncioTestCase):
             which=lambda name: "/usr/bin/orca-slicer" if name == "orca-slicer" else None,
         )
         self.assertEqual(slicer_res["slicer"], "orca-slicer")
-        runner.assert_awaited_once_with("orca-slicer", "--", str(stl.resolve()), timeout=15, check=False)
+        runner.assert_awaited_once_with("orca-slicer", "--", str(stl.resolve()), timeout=15, check=True)
 
 
 class DeployInstallIntegrateTests(unittest.TestCase):
@@ -735,7 +735,8 @@ class DeployInstallIntegrateTests(unittest.TestCase):
             (backups / "keep-unrelated.txt").write_text("important")
             for i in range(6):
                 d = backups / f"omapill-backup-20261213T00000{i}Z"
-                d.mkdir()
+                (d / "plugin").mkdir(parents=True)
+                (d / "plugin" / "manifest.json").write_text('{"version":"2.0.0"}')
                 os.utime(d, (1000 + i, 1000 + i))
             removed = deploy.prune_backups(backups, keep=3)
             self.assertEqual(len(removed), 3)

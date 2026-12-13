@@ -103,13 +103,14 @@ Item {
         return saved;
     }
 
-    // Grid placement with clamped effective width Math.min(u.w, cols) and hard GRID_MAX_ROWS
-    // loop bound so narrow screens (e.g. cols=2 with a Wide card) can NEVER infinite-loop.
+    // Grid placement with clamped effective width Math.min(u.w, cols) and hard GRID_MAX_ROWS = 20
+    // aligned strictly with omapill/bridge.py so QML never proposes or saves out-of-range rows.
+    readonly property int maxRows: 20
     readonly property var placed: {
-        const GRID_MAX_ROWS = 24;
+        const GRID_MAX_ROWS = 20;
         const used = [];
         const free = (r, c, w, h) => {
-            if (c < 0 || r < 0 || c + w > cols) return false;
+            if (c < 0 || r < 0 || c + w > cols || r + h > GRID_MAX_ROWS) return false;
             for (let dr = 0; dr < h; dr++) for (let dc = 0; dc < w; dc++) if (used[r + dr] && used[r + dr][c + dc]) return false;
             return true;
         };
@@ -126,7 +127,7 @@ Item {
             const u = unitsOf(id);
             const effW = Math.max(1, Math.min(u.w, cols));
             const saved = id !== "approvals" ? layout[id] : undefined;
-            if (Array.isArray(saved) && saved.length >= 2 && Number.isInteger(saved[0]) && Number.isInteger(saved[1]) && saved[1] < GRID_MAX_ROWS && free(saved[1], saved[0], effW, u.h)) {
+            if (Array.isArray(saved) && saved.length >= 2 && Number.isInteger(saved[0]) && Number.isInteger(saved[1]) && saved[1] + u.h <= GRID_MAX_ROWS && free(saved[1], saved[0], effW, u.h)) {
                 mark(saved[1], saved[0], effW, u.h);
                 slots[id] = {row: saved[1], col: saved[0], w: effW, h: u.h};
                 rowsUsed = Math.max(rowsUsed, saved[1] + u.h);
@@ -136,11 +137,11 @@ Item {
             const u = unitsOf(id);
             const effW = Math.max(1, Math.min(u.w, cols));
             let r = 0, c = 0, found = false;
-            while (!found && r < GRID_MAX_ROWS) {
+            while (!found && r + u.h <= GRID_MAX_ROWS) {
                 for (c = 0; c <= cols - effW && !found; c++) if (free(r, c, effW, u.h)) found = true;
                 if (!found) { r++; c = 0; } else c--;
             }
-            if (!found) { r = GRID_MAX_ROWS; c = 0; }
+            if (!found) { r = Math.max(0, GRID_MAX_ROWS - u.h); c = 0; }
             mark(r, c, effW, u.h);
             slots[id] = {row: r, col: c, w: effW, h: u.h};
             rowsUsed = Math.max(rowsUsed, r + u.h);
@@ -157,9 +158,12 @@ Item {
     function slotOf(id) { const p = placed.cards.find(c => c.id === id); return p ? {col: p.col, row: p.row, w: p.w, h: p.h} : null; }
 
     function fitsAt(id, col, row) {
+        const GRID_MAX_ROWS = 20;
         const u = unitsOf(id);
         const effW = Math.max(1, Math.min(u.w, cols));
-        if (col < 0 || row < 0 || col + effW > cols) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
+        if (!Number.isInteger(col) || !Number.isInteger(row) || col < 0 || row < 0 || col + effW > cols || row + u.h > GRID_MAX_ROWS) {
+            return {ok: false, swapWith: null, targetCol: col, targetRow: row};
+        }
         const occupants = new Set();
         for (const p of placed.cards) {
             if (p.id === id) continue;
@@ -172,13 +176,13 @@ Item {
             const otherId = [...occupants][0];
             const other = slotOf(otherId);
             const current = slotOf(id);
-            if (other && current && other.w === effW && other.h === u.h && other.col + effW <= cols && current.col + other.w <= cols) {
+            if (other && current && other.w === effW && other.h === u.h && other.col + effW <= cols && other.row + u.h <= GRID_MAX_ROWS && current.col + other.w <= cols && current.row + other.h <= GRID_MAX_ROWS) {
                 const used = new Set();
                 for (const p of placed.cards) {
                     let pc = p.col, pr = p.row, pw = p.w, ph = p.h;
                     if (p.id === id) { pc = other.col; pr = other.row; pw = effW; ph = u.h; }
                     else if (p.id === otherId) { pc = current.col; pr = current.row; }
-                    if (pc < 0 || pr < 0 || pc + pw > cols) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
+                    if (pc < 0 || pr < 0 || pc + pw > cols || pr + ph > GRID_MAX_ROWS) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
                     for (let dr = 0; dr < ph; dr++) for (let dc = 0; dc < pw; dc++) {
                         const cell = (pc + dc) + "," + (pr + dr);
                         if (used.has(cell)) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
@@ -192,17 +196,40 @@ Item {
     }
 
     function saveLayout(next) {
+        const GRID_MAX_ROWS = 20;
+        const _units = (typeof sizeUnits !== "undefined") ? sizeUnits : {s:{w:1,h:1}, m:{w:2,h:1}, l:{w:2,h:2}, w:{w:4,h:1}};
+        const _defs = (typeof defaultSize !== "undefined") ? defaultSize : {};
+        const _cols = (typeof cols !== "undefined") ? cols : 6;
         const keep = {};
-        for (const id of selected) if (next[id]) keep[id] = next[id];
+        const occupied = new Set();
+        for (const id of selected) {
+            const slot = next[id];
+            if (!Array.isArray(slot) || (slot.length !== 2 && slot.length !== 3)) continue;
+            const c = slot[0], r = slot[1];
+            const sz = slot.length === 3 ? slot[2] : (_defs[id] || "m");
+            const u = _units[sz];
+            if (!u || !Number.isInteger(c) || !Number.isInteger(r)) return;
+            if (c < 0 || r < 0 || c + u.w > _cols || r + u.h > GRID_MAX_ROWS) return;
+            for (let dr = 0; dr < u.h; dr++) for (let dc = 0; dc < u.w; dc++) {
+                const cell = (c + dc) + "," + (r + dr);
+                if (occupied.has(cell)) return;
+                occupied.add(cell);
+            }
+            keep[id] = slot;
+        }
         setting("shelfLayout", keep);
     }
 
     function dropCard(id, col, row) {
+        const GRID_MAX_ROWS = 20;
+        const u = unitsOf(id);
+        if (!Number.isInteger(col) || !Number.isInteger(row) || row < 0 || row + u.h > GRID_MAX_ROWS) return;
         const fit = fitsAt(id, col, row);
         if (!fit.ok) return;
         const current = slotOf(id);
         const destCol = fit.targetCol !== undefined ? fit.targetCol : col;
         const destRow = fit.targetRow !== undefined ? fit.targetRow : row;
+        if (destRow + u.h > GRID_MAX_ROWS) return;
         const next = Object.assign({}, layout);
         next[id] = [destCol, destRow, sizeOf(id)];
         if (fit.swapWith && current) next[fit.swapWith] = [current.col, current.row, sizeOf(fit.swapWith)];
@@ -230,17 +257,19 @@ Item {
     }
 
     function canResize(id, size) {
+        const GRID_MAX_ROWS = 20;
         const spot = slotOf(id);
         if (!spot) return false;
         const u = sizeUnits[size];
         if (!u) return false;
+        if (spot.col + u.w > cols || spot.row + u.h > GRID_MAX_ROWS) return false;
         for (const p of placed.cards) {
             if (p.id === id) continue;
             for (let dr = 0; dr < p.h; dr++) for (let dc = 0; dc < p.w; dc++)
                 for (let er = 0; er < u.h; er++) for (let ec = 0; ec < u.w; ec++)
                     if (p.col + dc === spot.col + ec && p.row + dr === spot.row + er) return false;
         }
-        return spot.col + u.w <= cols;
+        return true;
     }
 
     function resizeCard(id, size) {
@@ -254,7 +283,7 @@ Item {
     property string dragId: ""
     property var dragHover: null
     readonly property var dragFit: (dragId && dragHover) ? fitsAt(dragId, dragHover.col, dragHover.row) : null
-    readonly property int editRows: Math.max(placed.rows, 1) + 1
+    readonly property int editRows: Math.min(root.maxRows, Math.max(placed.rows, 1) + 1)
     readonly property var occupiedCells: {
         const s = new Set();
         for (const p of placed.cards) for (let dr = 0; dr < p.h; dr++) for (let dc = 0; dc < p.w; dc++) s.add((p.col + dc) + "," + (p.row + dr));

@@ -48,12 +48,19 @@ Item {
     readonly property string executable: decodeURIComponent(Qt.resolvedUrl("bin/omapill").toString().replace(/^file:\/\//, ""))
     signal actionFinished(string action)
     signal previewReady(string identity, string url)
-    signal actionResult(string action, var result)
-    signal actionFailed(string action, string error)
+    signal actionResult(string action, var result, string id)
+    signal actionFailed(string action, string error, string id)
     property var pending: ({})
     property var pendingDeadlines: ({})
     property bool hasPending: false
     readonly property int rpcTimeoutMs: 20000
+
+    function timeoutForAction(action) {
+        if (action === "drop.action" || action === "taildrop.send" || action === "taildrop.sendPath") return 615000;
+        if (action === "calendar.connect" || action === "calendar.grantWrite" || action === "files.pick") return 375000;
+        if (action === "screenshot" || action === "taildrop.receive" || action === "usage.refresh") return 135000;
+        return root.rpcTimeoutMs;
+    }
 
     function _syncPendingFlag() {
         root.hasPending = Object.keys(root.pending || {}).length > 0;
@@ -71,7 +78,7 @@ Item {
                 delete root.pendingDeadlines[id];
                 if (action) {
                     root.error = "OmaPill request timed out (" + action + ")";
-                    root.actionFailed(action, "Request timed out");
+                    root.actionFailed(action, "Request timed out", id);
                 }
             }
         }
@@ -104,7 +111,7 @@ Item {
         root.hasPending = false;
         for (let i = 0; i < ids.length; i++) {
             const action = prev[ids[i]];
-            if (action) root.actionFailed(action, reason);
+            if (action) root.actionFailed(action, reason, ids[i]);
         }
     }
 
@@ -116,15 +123,16 @@ Item {
     function command(action, data) {
         if (!bridge.running) {
             error = "OmaPill is reconnecting";
-            actionFailed(action, error);
-            return;
+            actionFailed(action, error, "");
+            return "";
         }
         const id = String(++sequence);
         pending[id] = action;
-        const timeoutMs = (action === "files.pick" || action === "drop.action" || action === "calendar.connect" || action === "calendar.grantWrite") ? 360000 : root.rpcTimeoutMs;
+        const timeoutMs = root.timeoutForAction(action);
         pendingDeadlines[id] = Date.now() + timeoutMs;
         root.hasPending = true;
         bridge.write(JSON.stringify({id: id, op: action, data: data || {}}) + "\n");
+        return id;
     }
     function setting(key, value) { command("settings.set", {key: key, value: value}); }
     function setMode(name) { command("mode.set", {mode: name}); }
@@ -149,21 +157,23 @@ Item {
                     } else if (message.type === "delta" && message.patch) {
                         root.mergeDelta(message.patch);
                     } else if (message.type === "error") {
-                        const failed = root.pending[message.id] || "";
+                        const reqId = message.id !== undefined && message.id !== null ? String(message.id) : "";
+                        const failed = root.pending[reqId] || "";
                         root.error = message.error || "Unknown error";
-                        delete root.pending[message.id];
-                        delete root.pendingDeadlines[message.id];
+                        delete root.pending[reqId];
+                        delete root.pendingDeadlines[reqId];
                         root._syncPendingFlag();
-                        if (failed) root.actionFailed(failed, message.error || "");
+                        if (failed) root.actionFailed(failed, message.error || "", reqId);
                     } else if (message.type === "result") {
-                        const action = root.pending[message.id] || "";
-                        delete root.pending[message.id];
-                        delete root.pendingDeadlines[message.id];
+                        const reqId = message.id !== undefined && message.id !== null ? String(message.id) : "";
+                        const action = root.pending[reqId] || "";
+                        delete root.pending[reqId];
+                        delete root.pendingDeadlines[reqId];
                         root._syncPendingFlag();
                         root.error = "";
                         root.actionFinished(action);
                         if (action === "clipboard.preview" && message.result) root.previewReady(message.result.id, message.result.url);
-                        root.actionResult(action, message.result);
+                        root.actionResult(action, message.result, reqId);
                     } else if (!message.type && message.connected !== undefined) {
                         root.applySnapshot(message);
                     }

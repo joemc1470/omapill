@@ -8,9 +8,11 @@ import re
 import shutil
 import struct
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,8 +37,20 @@ MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB aggregate cap
 MAX_IMAGE_BYTES = 50 * 1024 * 1024       # 50 MiB per-image cap
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-_PNG_METADATA_CHUNKS = frozenset({b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME"})
+_PNG_METADATA_CHUNKS = frozenset({b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME", b"dSIG"})
+_PNG_SAFE_CHUNKS = frozenset({
+    b"IHDR", b"PLTE", b"IDAT", b"IEND",
+    b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"iCCP", b"pHYs", b"sBIT", b"bKGD",
+    b"acTL", b"fcTL", b"fdAT",
+})
 _JPEG_METADATA_MARKERS = frozenset(range(0xE1, 0xF0)) | {0xFE}
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+})
+_WEBP_METADATA_CHUNKS = frozenset({b"EXIF", b"XMP "})
+_WEBP_IMAGE_CHUNKS = frozenset({b"VP8 ", b"VP8L", b"ANMF"})
+_ZIP_STREAM_CHUNK = 256 * 1024
 
 
 def is_media_capture_file(name: str) -> bool:
@@ -303,77 +317,238 @@ async def ocr_image_to_clipboard(
         raise ValueError("OCR requires an image file (.png, .jpg, .jpeg, .webp)")
     if not lookup("tesseract"):
         raise RuntimeError("tesseract is not installed")
+    if not lookup("wl-copy"):
+        raise RuntimeError("wl-copy is not installed")
     text = await runner("tesseract", str(resolved), "stdout", timeout=60)
-    if lookup("wl-copy"):
-        await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=text.encode("utf-8"), timeout=10)
-    return {"status": "ok", "path": str(resolved), "text": text, "chars": len(text)}
+    await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=text.encode("utf-8"), timeout=10)
+    return {"status": "ok", "path": str(resolved), "text": text, "chars": len(text), "copied": True}
+
+
+def _parse_png(raw: bytes, *, strip: bool) -> bytes:
+    """Strictly validate PNG signature, IHDR, per-chunk IEEE CRC32, IDAT, and IEND.
+
+    When ``strip=True``, drops all ancillary metadata chunks and keeps only critical +
+    safe rendering chunks. When ``strip=False``, rejects any remaining metadata chunks.
+    """
+    if not raw.startswith(_PNG_SIGNATURE):
+        raise ValueError("Malformed PNG file: invalid signature")
+    out = bytearray(raw[:8]) if strip else None
+    pos = 8
+    n = len(raw)
+    chunk_index = 0
+    saw_ihdr = False
+    saw_iend = False
+    idat_bytes = 0
+
+    while pos < n:
+        if pos + 12 > n:
+            raise ValueError("Malformed PNG file: truncated chunk header")
+        length = struct.unpack("!I", raw[pos:pos + 4])[0]
+        ctype = raw[pos + 4:pos + 8]
+        chunk_data_start = pos + 8
+        chunk_data_end = chunk_data_start + length
+        chunk_end = chunk_data_end + 4
+        if chunk_end > n:
+            raise ValueError("Malformed PNG file: truncated chunk payload")
+        chunk_data = raw[chunk_data_start:chunk_data_end]
+        stored_crc = struct.unpack("!I", raw[chunk_data_end:chunk_end])[0]
+        expected_crc = zlib.crc32(ctype + chunk_data) & 0xFFFFFFFF
+        if stored_crc != expected_crc:
+            raise ValueError(f"Malformed PNG file: CRC mismatch in {ctype!r} chunk")
+
+        if chunk_index == 0:
+            if ctype != b"IHDR":
+                raise ValueError("Malformed PNG file: first chunk must be IHDR")
+            if length != 13:
+                raise ValueError("Malformed PNG file: IHDR chunk must be exactly 13 bytes")
+            width, height = struct.unpack("!II", chunk_data[:8])
+            if width == 0 or height == 0:
+                raise ValueError("Malformed PNG file: IHDR dimensions must be non-zero")
+            saw_ihdr = True
+        elif ctype == b"IHDR":
+            raise ValueError("Malformed PNG file: duplicate IHDR chunk")
+        elif ctype == b"IDAT":
+            idat_bytes += length
+        elif ctype == b"IEND":
+            if length != 0:
+                raise ValueError("Malformed PNG file: IEND chunk must have zero length")
+            saw_iend = True
+
+        is_ancillary = bool(ctype[0] & 0x20)
+        is_forbidden_meta = (ctype in _PNG_METADATA_CHUNKS) or (is_ancillary and ctype not in _PNG_SAFE_CHUNKS)
+        if strip:
+            if not is_forbidden_meta:
+                assert out is not None
+                out.extend(raw[pos:chunk_end])
+        else:
+            if is_forbidden_meta:
+                raise ValueError(f"Stripped PNG verification failed: metadata chunk {ctype!r} remains")
+
+        pos = chunk_end
+        chunk_index += 1
+        if saw_iend:
+            if pos != n:
+                raise ValueError("Malformed PNG file: trailing data after IEND chunk")
+            break
+
+    if not saw_ihdr:
+        raise ValueError("Malformed PNG file: missing IHDR chunk")
+    if idat_bytes <= 0:
+        raise ValueError("Malformed PNG file: missing non-empty IDAT image data")
+    if not saw_iend:
+        raise ValueError("Malformed PNG file: missing IEND chunk")
+    return bytes(out) if out is not None else raw
+
+
+def _parse_jpeg(raw: bytes, *, strip: bool) -> bytes:
+    """Strictly parse a JPEG stream through all entropy-coded scans to EOI.
+
+    Requires SOI, at least one SOF frame header, at least one SOS scan, and EOI.
+    Strips (or rejects when ``strip=False``) ALL APP1..APP15 and COM segments both
+    BEFORE and AFTER SOS (including multi-scan progressive JPEGs).
+    """
+    if len(raw) < 4 or not raw.startswith(b"\xff\xd8"):
+        raise ValueError("Malformed JPEG file: missing SOI marker")
+    out = bytearray(b"\xff\xd8") if strip else None
+    pos = 2
+    n = len(raw)
+    saw_sof = False
+    saw_sos = False
+    saw_eoi = False
+
+    while pos < n:
+        if raw[pos] != 0xFF:
+            raise ValueError("Malformed JPEG file: expected marker prefix 0xFF")
+        while pos < n and raw[pos] == 0xFF:
+            pos += 1
+        if pos >= n:
+            raise ValueError("Malformed JPEG file: truncated marker")
+        marker = raw[pos]
+        pos += 1
+
+        if marker == 0xD9:  # EOI
+            saw_eoi = True
+            if out is not None:
+                out.extend(b"\xff\xd9")
+            if not strip and pos != n:
+                raise ValueError("Stripped JPEG verification failed: trailing data after EOI")
+            break
+
+        if marker == 0xD8:
+            raise ValueError("Malformed JPEG file: unexpected nested SOI marker")
+
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            if out is not None:
+                out.extend(bytes([0xFF, marker]))
+            continue
+
+        if pos + 2 > n:
+            raise ValueError("Malformed JPEG file: truncated segment length")
+        seg_len = struct.unpack("!H", raw[pos:pos + 2])[0]
+        if seg_len < 2 or pos + seg_len > n:
+            raise ValueError("Malformed JPEG file: invalid segment length")
+
+        if marker in _JPEG_SOF_MARKERS:
+            if seg_len < 8:
+                raise ValueError("Malformed JPEG file: invalid SOF frame header")
+            saw_sof = True
+
+        if marker == 0xDA:  # SOS: header followed by entropy-coded scan until next real marker
+            if not saw_sof:
+                raise ValueError("Malformed JPEG file: SOS before SOF frame header")
+            if seg_len < 6:
+                raise ValueError("Malformed JPEG file: invalid SOS header length")
+            saw_sos = True
+            header_end = pos + seg_len
+            scan_pos = header_end
+            next_marker_pos = -1
+            while scan_pos < n:
+                if raw[scan_pos] != 0xFF:
+                    scan_pos += 1
+                    continue
+                ff_start = scan_pos
+                while scan_pos < n and raw[scan_pos] == 0xFF:
+                    scan_pos += 1
+                if scan_pos >= n:
+                    raise ValueError("Malformed JPEG file: truncated entropy-coded scan")
+                code = raw[scan_pos]
+                if code == 0x00 or (0xD0 <= code <= 0xD7):
+                    # Byte-stuffed 0xFF or restart marker RST0..RST7 inside scan data.
+                    scan_pos += 1
+                    continue
+                next_marker_pos = ff_start
+                break
+            if next_marker_pos < 0:
+                raise ValueError("Malformed JPEG file: entropy scan missing terminating marker/EOI")
+            if out is not None:
+                out.extend(b"\xff\xda")
+                out.extend(raw[pos:next_marker_pos])
+            pos = next_marker_pos
+            continue
+
+        if marker in _JPEG_METADATA_MARKERS:
+            if not strip:
+                raise ValueError(f"Stripped JPEG verification failed: metadata marker 0x{marker:02x} remains")
+        elif out is not None:
+            out.extend(bytes([0xFF, marker]))
+            out.extend(raw[pos:pos + seg_len])
+
+        pos += seg_len
+
+    if not saw_sof:
+        raise ValueError("Malformed JPEG file: missing SOF frame header")
+    if not saw_sos:
+        raise ValueError("Malformed JPEG file: missing SOS scan")
+    if not saw_eoi:
+        raise ValueError("Malformed JPEG file: missing EOI marker")
+    return bytes(out) if out is not None else raw
+
+
+def _verify_stripped_webp_bytes(data: bytes) -> None:
+    """Parse a RIFF/WEBP container and confirm valid structure with zero EXIF or XMP chunks."""
+    if len(data) < 12 or data[0:4] != b"RIFF" or data[8:12] != b"WEBP":
+        raise ValueError("Stripped WebP verification failed: invalid RIFF/WEBP header")
+    riff_size = struct.unpack("<I", data[4:8])[0]
+    if riff_size + 8 != len(data):
+        raise ValueError("Stripped WebP verification failed: RIFF container size mismatch")
+    pos = 12
+    n = len(data)
+    saw_image = False
+    while pos < n:
+        if pos + 8 > n:
+            raise ValueError("Stripped WebP verification failed: truncated RIFF chunk header")
+        fourcc = data[pos:pos + 4]
+        chunk_size = struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        padded = chunk_size + (chunk_size & 1)
+        if pos + 8 + chunk_size > n or pos + 8 + padded > n:
+            raise ValueError("Stripped WebP verification failed: truncated RIFF chunk payload")
+        if fourcc in _WEBP_METADATA_CHUNKS:
+            raise ValueError(f"Stripped WebP verification failed: metadata chunk {fourcc!r} remains")
+        if fourcc == b"VP8X":
+            if chunk_size < 10:
+                raise ValueError("Stripped WebP verification failed: invalid VP8X chunk")
+            flags = data[pos + 8]
+            if flags & 0x0C:  # bit 2 = XMP (0x04), bit 3 = EXIF (0x08)
+                raise ValueError("Stripped WebP verification failed: VP8X EXIF/XMP flag remains set")
+        if fourcc in _WEBP_IMAGE_CHUNKS:
+            saw_image = True
+        pos += 8 + padded
+    if not saw_image:
+        raise ValueError("Stripped WebP verification failed: missing WebP image bitstream chunk")
 
 
 def _verify_stripped_image_bytes(data: bytes, ext: str) -> None:
-    """Parse stripped PNG/JPEG output and confirm structure is valid with zero metadata chunks/segments."""
-    if ext == ".png":
-        if not data.startswith(_PNG_SIGNATURE):
-            raise ValueError("Stripped PNG verification failed: invalid signature")
-        pos = 8
-        n = len(data)
-        saw_ihdr = False
-        saw_iend = False
-        while pos < n:
-            if pos + 12 > n:
-                raise ValueError("Stripped PNG verification failed: truncated chunk")
-            length = struct.unpack("!I", data[pos:pos + 4])[0]
-            ctype = data[pos + 4:pos + 8]
-            chunk_end = pos + 12 + length
-            if chunk_end > n:
-                raise ValueError("Stripped PNG verification failed: chunk exceeds length")
-            if ctype in _PNG_METADATA_CHUNKS:
-                raise ValueError(f"Stripped PNG verification failed: metadata chunk {ctype!r} remains")
-            if ctype == b"IHDR":
-                saw_ihdr = True
-            elif ctype == b"IEND":
-                saw_iend = True
-                pos = chunk_end
-                break
-            pos = chunk_end
-        if not saw_ihdr or not saw_iend:
-            raise ValueError("Stripped PNG verification failed: missing IHDR or IEND")
+    """Parse stripped PNG/JPEG/WebP output and confirm structure is valid with zero metadata."""
+    ext_l = ext.lower()
+    if ext_l == ".png":
+        _parse_png(data, strip=False)
         return
-
-    if ext in (".jpg", ".jpeg"):
-        if not data.startswith(b"\xff\xd8"):
-            raise ValueError("Stripped JPEG verification failed: invalid SOI")
-        pos = 2
-        n = len(data)
-        saw_scan_or_end = False
-        while pos + 2 <= n:
-            if data[pos] != 0xFF:
-                raise ValueError("Stripped JPEG verification failed: unexpected marker byte")
-            while pos < n and data[pos] == 0xFF:
-                pos += 1
-            if pos >= n:
-                break
-            marker = data[pos]
-            pos += 1
-            if marker == 0xDA:  # SOS
-                saw_scan_or_end = True
-                break
-            if marker == 0xD9:  # EOI
-                saw_scan_or_end = True
-                break
-            if 0xD0 <= marker <= 0xD7 or marker == 0x01:
-                continue
-            if pos + 2 > n:
-                raise ValueError("Stripped JPEG verification failed: truncated segment header")
-            seg_len = struct.unpack("!H", data[pos:pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > n:
-                raise ValueError("Stripped JPEG verification failed: invalid segment length")
-            if marker in _JPEG_METADATA_MARKERS:
-                raise ValueError(f"Stripped JPEG verification failed: metadata marker 0x{marker:02x} remains")
-            pos += seg_len
-        if not saw_scan_or_end:
-            raise ValueError("Stripped JPEG verification failed: truncated JPEG stream")
+    if ext_l in (".jpg", ".jpeg"):
+        _parse_jpeg(data, strip=False)
         return
-
+    if ext_l == ".webp":
+        _verify_stripped_webp_bytes(data)
+        return
     raise ValueError(f"Cannot verify stripped metadata for unsupported format: {ext}")
 
 
@@ -393,75 +568,12 @@ def strip_image_metadata_bytes(data: bytes, suffix: str) -> bytes:
     raw = bytes(data)
 
     if ext == ".png":
-        if not raw.startswith(_PNG_SIGNATURE):
-            raise ValueError("Malformed PNG file: missing PNG signature")
-        out = bytearray(raw[:8])
-        pos = 8
-        n = len(raw)
-        saw_ihdr = False
-        saw_iend = False
-        while pos < n:
-            if pos + 12 > n:
-                raise ValueError("Malformed PNG file: truncated chunk header")
-            length = struct.unpack("!I", raw[pos:pos + 4])[0]
-            ctype = raw[pos + 4:pos + 8]
-            chunk_end = pos + 12 + length
-            if chunk_end > n:
-                raise ValueError("Malformed PNG file: truncated chunk payload")
-            if ctype == b"IHDR":
-                saw_ihdr = True
-            if ctype not in _PNG_METADATA_CHUNKS:
-                out.extend(raw[pos:chunk_end])
-            pos = chunk_end
-            if ctype == b"IEND":
-                saw_iend = True
-                break
-        if not saw_ihdr or not saw_iend:
-            raise ValueError("Malformed PNG file: missing IHDR or IEND chunk")
-        cleaned = bytes(out)
+        cleaned = _parse_png(raw, strip=True)
         _verify_stripped_image_bytes(cleaned, ".png")
         return cleaned
 
     if ext in (".jpg", ".jpeg"):
-        if not raw.startswith(b"\xff\xd8"):
-            raise ValueError("Malformed JPEG file: missing SOI marker")
-        out = bytearray(b"\xff\xd8")
-        pos = 2
-        n = len(raw)
-        saw_scan_or_end = False
-        while pos + 2 <= n:
-            if raw[pos] != 0xFF:
-                raise ValueError("Malformed JPEG file: expected marker prefix 0xFF")
-            while pos < n and raw[pos] == 0xFF:
-                pos += 1
-            if pos >= n:
-                raise ValueError("Malformed JPEG file: truncated marker")
-            marker = raw[pos]
-            pos += 1
-            if marker == 0xDA:  # SOS: rest of stream is entropy-coded image data through EOI
-                out.extend(b"\xff\xda")
-                out.extend(raw[pos:])
-                saw_scan_or_end = True
-                break
-            if marker == 0xD9:  # EOI
-                out.extend(b"\xff\xd9")
-                saw_scan_or_end = True
-                break
-            if 0xD0 <= marker <= 0xD7 or marker == 0x01:
-                out.extend(bytes([0xFF, marker]))
-                continue
-            if pos + 2 > n:
-                raise ValueError("Malformed JPEG file: truncated segment length")
-            seg_len = struct.unpack("!H", raw[pos:pos + 2])[0]
-            if seg_len < 2 or pos + seg_len > n:
-                raise ValueError("Malformed JPEG file: invalid segment length")
-            if marker not in _JPEG_METADATA_MARKERS:
-                out.extend(bytes([0xFF, marker]))
-                out.extend(raw[pos:pos + seg_len])
-            pos += seg_len
-        if not saw_scan_or_end:
-            raise ValueError("Malformed JPEG file: missing SOS or EOI marker")
-        cleaned = bytes(out)
+        cleaned = _parse_jpeg(raw, strip=True)
         _verify_stripped_image_bytes(cleaned, ext)
         return cleaned
 
@@ -472,6 +584,26 @@ def _strip_stdlib_file(resolved: Path, staged_out: Path, ext: str) -> None:
     raw = resolved.read_bytes()
     cleaned = strip_image_metadata_bytes(raw, ext)
     staged_out.write_bytes(cleaned)
+
+
+def _verify_and_publish_stripped_image(
+    staged_out: Path,
+    dest_dir: Path,
+    stem: str,
+    ext: str,
+    cancel_event: threading.Event | None = None,
+) -> tuple[Path, int]:
+    """Read, strictly verify, and exclusively publish stripped image off the event loop."""
+    if not staged_out.is_file():
+        raise RuntimeError("Metadata stripping produced no output file")
+    raw = staged_out.read_bytes()
+    if not raw:
+        raise RuntimeError("Metadata stripping produced an empty output file")
+    _verify_stripped_image_bytes(raw, ext)
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError()
+    out_path = _publish_exclusive(staged_out, dest_dir, stem, ext)
+    return out_path, len(raw)
 
 
 async def strip_exif_and_compress(
@@ -488,7 +620,7 @@ async def strip_exif_and_compress(
     ext = resolved.suffix.lower()
     if ext not in IMAGE_EXTENSIONS:
         raise ValueError("Strip EXIF & Compress requires an image file (.png, .jpg, .jpeg, .webp)")
-    bytes_before = resolved.stat().st_size
+    bytes_before = await asyncio.to_thread(lambda: resolved.stat().st_size)
     if bytes_before > MAX_IMAGE_BYTES:
         raise ValueError(f"Image exceeds maximum size ({MAX_IMAGE_BYTES // (1024 * 1024)} MiB)")
     q = max(30, min(98, int(quality)))
@@ -502,27 +634,32 @@ async def strip_exif_and_compress(
             f"Cannot strip metadata from {ext} without exiftool or ImageMagick (magick/convert)"
         )
 
+    cancel_event = threading.Event()
     with tempfile.TemporaryDirectory(prefix="omapill-strip-") as tmp:
         os.chmod(tmp, 0o700)
         staged_out = Path(tmp) / f"clean{ext}"
-        if magick_tool:
-            await runner(magick_tool, str(resolved), "-strip", "-quality", str(q), str(staged_out), timeout=60)
-            method = magick_tool
-        elif exiftool_bin:
-            await runner(exiftool_bin, "-all=", "-o", str(staged_out), "--", str(resolved), timeout=60)
-            method = exiftool_bin
-        else:
-            await asyncio.to_thread(_strip_stdlib_file, resolved, staged_out, ext)
-            method = "stdlib"
+        try:
+            if magick_tool:
+                await runner(magick_tool, str(resolved), "-strip", "-quality", str(q), str(staged_out), timeout=60)
+                method = magick_tool
+            elif exiftool_bin:
+                await runner(exiftool_bin, "-all=", "-o", str(staged_out), "--", str(resolved), timeout=60)
+                method = exiftool_bin
+            else:
+                await asyncio.to_thread(_strip_stdlib_file, resolved, staged_out, ext)
+                method = "stdlib"
 
-        if not staged_out.is_file() or staged_out.stat().st_size == 0:
-            raise RuntimeError("Metadata stripping produced no output file")
-        if ext in STDLIB_STRIP_EXTENSIONS:
-            await asyncio.to_thread(_verify_stripped_image_bytes, staged_out.read_bytes(), ext)
-
-        out_path = await asyncio.to_thread(
-            _publish_exclusive, staged_out, dest_dir, f"{resolved.stem}-clean", ext
-        )
+            out_path, bytes_after = await asyncio.to_thread(
+                _verify_and_publish_stripped_image,
+                staged_out,
+                dest_dir,
+                f"{resolved.stem}-clean",
+                ext,
+                cancel_event,
+            )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
 
     return {
         "status": "ok",
@@ -530,8 +667,49 @@ async def strip_exif_and_compress(
         "output": str(out_path),
         "method": method,
         "bytesBefore": bytes_before,
-        "bytesAfter": out_path.stat().st_size,
+        "bytesAfter": bytes_after,
     }
+
+
+def _stage_zip_archive(
+    resolved: list[Path],
+    staged_zip: Path,
+    max_total_bytes: int,
+    cancel_event: threading.Event | None = None,
+) -> None:
+    """Stream validated local files into ``staged_zip``, enforcing actual streamed byte limit."""
+    total_stat = sum(src.stat().st_size for src in resolved)
+    if total_stat > max_total_bytes:
+        raise ValueError(
+            f"Selected files exceed maximum ZIP size ({max_total_bytes // (1024 * 1024)} MiB)"
+        )
+
+    streamed_bytes = 0
+    used_names: dict[str, int] = {}
+    with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        for src in resolved:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError()
+            arcname = src.name
+            count = used_names.get(arcname, 0)
+            used_names[arcname] = count + 1
+            if count > 0:
+                arcname = f"{src.stem}-{count}{src.suffix}"
+            zinfo = zipfile.ZipInfo.from_file(src, arcname=arcname)
+            zinfo.compress_type = zipfile.ZIP_DEFLATED
+            with src.open("rb") as src_fh, zf.open(zinfo, "w") as dst_fh:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise asyncio.CancelledError()
+                    chunk = src_fh.read(_ZIP_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    streamed_bytes += len(chunk)
+                    if streamed_bytes > max_total_bytes:
+                        raise ValueError(
+                            f"Selected files exceed maximum ZIP size ({max_total_bytes // (1024 * 1024)} MiB)"
+                        )
+                    dst_fh.write(chunk)
 
 
 def create_zip_bundle(
@@ -540,17 +718,12 @@ def create_zip_bundle(
     output_dir: Path | None = None,
     archive_name: str | None = None,
     max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
+    cancel_event: threading.Event | None = None,
 ) -> Path:
     """Bundle multiple validated local files into an exclusive compressed ZIP archive (pure stdlib)."""
     resolved = validate_dropped_paths(paths)
     if len(resolved) < 2:
         raise ValueError("Zip bundle requires at least 2 files")
-
-    total_bytes = sum(src.stat().st_size for src in resolved)
-    if total_bytes > max_total_bytes:
-        raise ValueError(
-            f"Selected files exceed maximum ZIP size ({max_total_bytes // (1024 * 1024)} MiB)"
-        )
 
     if output_dir is not None:
         target_dir = Path(output_dir)
@@ -566,15 +739,9 @@ def create_zip_bundle(
     with tempfile.TemporaryDirectory(prefix="omapill-zip-") as tmp:
         os.chmod(tmp, 0o700)
         staged_zip = Path(tmp) / "bundle.zip"
-        used_names: dict[str, int] = {}
-        with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-            for src in resolved:
-                arcname = src.name
-                count = used_names.get(arcname, 0)
-                used_names[arcname] = count + 1
-                if count > 0:
-                    arcname = f"{src.stem}-{count}{src.suffix}"
-                zf.write(src, arcname=arcname)
+        _stage_zip_archive(resolved, staged_zip, max_total_bytes, cancel_event=cancel_event)
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError()
         return _publish_exclusive(staged_zip, target_dir, stem, ".zip")
 
 
@@ -583,23 +750,51 @@ async def zip_and_copy_paths(
     *,
     output_dir: Path | None = None,
     archive_name: str | None = None,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
     runner=run,
     which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Create a ZIP bundle off the event loop and copy its path to the Wayland clipboard."""
+    """Create a ZIP bundle off the event loop (cancellation-safe) and copy its path to clipboard."""
     lookup = which or shutil.which
-    zip_path = await asyncio.to_thread(
-        create_zip_bundle, paths, output_dir=output_dir, archive_name=archive_name
-    )
-    copied = False
-    if lookup("wl-copy"):
-        await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=str(zip_path).encode("utf-8"), timeout=10)
-        copied = True
+    resolved = validate_dropped_paths(paths)
+    if len(resolved) < 2:
+        raise ValueError("Zip bundle requires at least 2 files")
+    if not lookup("wl-copy"):
+        raise RuntimeError("wl-copy is not installed")
+
+    if output_dir is not None:
+        target_dir = Path(output_dir)
+    else:
+        downloads = Path.home() / "Downloads"
+        target_dir = downloads if downloads.is_dir() else Path(tempfile.gettempdir())
+
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    raw_name = archive_name or f"omapill-bundle-{stamp}.zip"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+    stem = safe_name[:-4] if safe_name.lower().endswith(".zip") else safe_name
+
+    cancel_event = threading.Event()
+    with tempfile.TemporaryDirectory(prefix="omapill-zip-") as tmp:
+        os.chmod(tmp, 0o700)
+        staged_zip = Path(tmp) / "bundle.zip"
+        try:
+            await asyncio.to_thread(
+                _stage_zip_archive, resolved, staged_zip, max_total_bytes, cancel_event
+            )
+            # Separate guarded publication step: cancelled work NEVER publishes an archive.
+            if cancel_event.is_set():
+                raise asyncio.CancelledError()
+            zip_path = await asyncio.to_thread(_publish_exclusive, staged_zip, target_dir, stem, ".zip")
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+
+    await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=str(zip_path).encode("utf-8"), timeout=10)
     return {
         "status": "ok",
         "archive": str(zip_path),
-        "count": len(paths),
-        "copied": copied,
+        "count": len(resolved),
+        "copied": True,
     }
 
 
@@ -619,7 +814,7 @@ async def open_in_slicer(
     if slicer is None:
         raise RuntimeError("No supported slicer found (orca-slicer, bambu-studio, prusa-slicer)")
     binary, display = slicer
-    await runner(binary, "--", *[str(p) for p in models], timeout=15, check=False)
+    await runner(binary, "--", *[str(p) for p in models], timeout=15, check=True)
     return {
         "status": "ok",
         "slicer": binary,

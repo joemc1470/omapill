@@ -52,6 +52,26 @@ def config():
     value = load_json(directory("config") / "settings.json", {})
     return value if isinstance(value, dict) else {}
 
+
+def load_config_strict() -> dict | None:
+    """Read settings.json, distinguishing a valid empty {} from a parse or read error.
+
+    Returns ``{}`` when the file is absent or contains ``{}``, the parsed dict on
+    success, or ``None`` if the file cannot be read or contains invalid/non-object JSON.
+    """
+    path = directory("config") / "settings.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
 def local_file(value: str) -> Path:
     if value.startswith("file:"):
         uri = urlparse(value)
@@ -82,7 +102,7 @@ class CommandError(RuntimeError):
         self.stderr = stderr
 
 
-async def run(*args, data=None, timeout=15, check=True):
+async def run(*args, data=None, timeout=15, check=True, strip_output=True):
     process = await asyncio.create_subprocess_exec(*[str(a) for a in args],
         stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -93,7 +113,8 @@ async def run(*args, data=None, timeout=15, check=True):
             process.kill()
         await process.wait()
         raise
-    out_text = out.decode(errors="replace").strip()
+    decoded_out = out.decode(errors="replace")
+    out_text = decoded_out.strip() if strip_output else decoded_out.rstrip("\r\n")
     err_text = err.decode(errors="replace").strip()
     if check and process.returncode:
         raise CommandError(

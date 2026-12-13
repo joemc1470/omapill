@@ -99,6 +99,8 @@ class ObsAdapter:
         self._enabled: bool = False
         self._url: str = DEFAULT_OBS_URL
         self._password: str = ""
+        self._use_keyring: bool = False
+        self._password_loaded: bool = False
         self._auto_mode: bool = True
         self._mic_input: str = ""
         self._heartbeat_interval: float = 30.0
@@ -107,6 +109,7 @@ class ObsAdapter:
 
         self._enabled_event = asyncio.Event()
         self._ws: AsyncWebSocketClient | None = None
+        self._conn_task: asyncio.Task[float] | None = None
         self._pending: dict[str, asyncio.Future[dict[str, Any]]] = {}
 
         self.state: dict[str, Any] = self._blank_state()
@@ -133,15 +136,20 @@ class ObsAdapter:
         validate_ws_url(raw_url)
 
         password = str(settings.get("obsPassword", settings.get("password", "")) or "")
-        if not password and enabled and settings.get("obsUseKeyring", False):
-            password = lookup_obs_password_from_keyring()
+        use_keyring = bool(settings.get("obsUseKeyring", False))
         auto_mode = bool(settings.get("obsAutoMode", settings.get("autoMode", True)))
         mic_input = str(settings.get("obsMicInput", settings.get("micInput", "")) or "").strip()
 
-        url_or_auth_changed = (raw_url != self._url) or (password != self._password)
+        url_or_auth_changed = (
+            (raw_url != self._url)
+            or (password != self._password)
+            or (use_keyring != self._use_keyring)
+        )
         self._config_gen += 1
         self._url = raw_url
         self._password = password
+        self._use_keyring = use_keyring
+        self._password_loaded = bool(password)
         self._auto_mode = auto_mode
         self._mic_input = mic_input
         self._enabled = enabled
@@ -149,14 +157,18 @@ class ObsAdapter:
 
         if enabled:
             self._enabled_event.set()
-            if url_or_auth_changed and self._ws is not None and not self._ws.closed:
-                # Trigger reconnect with updated settings on next loop iteration.
-                try:
-                    asyncio.get_running_loop().create_task(self._ws.close())
-                except RuntimeError:
-                    pass
+            if url_or_auth_changed:
+                if self._conn_task is not None and not self._conn_task.done():
+                    self._conn_task.cancel()
+                if self._ws is not None and not self._ws.closed:
+                    try:
+                        asyncio.get_running_loop().create_task(self._ws.close())
+                    except RuntimeError:
+                        pass
         else:
             self._enabled_event.clear()
+            if self._conn_task is not None and not self._conn_task.done():
+                self._conn_task.cancel()
             self._reset_disconnected(clear_error=True)
             if self._ws is not None and not self._ws.closed:
                 try:
@@ -387,18 +399,50 @@ class ObsAdapter:
     # ------------------------------------------------------------------
     # Event-Driven Connection Loop (0 idle cost when disabled)
     # ------------------------------------------------------------------
-    async def _connect_and_listen(self) -> float:
-        ws = self._ws_factory(self._url, timeout=10.0)
+    async def _resolve_password(self, gen: int) -> str | None:
+        """Resolve OBS password off the event loop when keyring lookup is enabled."""
+        if not self._enabled or self._config_gen != gen:
+            return None
+        password = self._password
+        if not password and self._use_keyring and not self._password_loaded:
+            looked = await asyncio.to_thread(lookup_obs_password_from_keyring)
+            if not self._enabled or self._config_gen != gen:
+                return None
+            if looked:
+                self._password = looked
+                self._password_loaded = True
+                password = looked
+        return password
+
+    async def _connect_and_listen(self, gen: int | None = None) -> float:
+        expected_gen = self._config_gen if gen is None else gen
+        if not self._enabled or self._config_gen != expected_gen:
+            return 0.0
+        url = self._url
+        mic_input = self._mic_input
+        password = await self._resolve_password(expected_gen)
+        if password is None or not self._enabled or self._config_gen != expected_gen:
+            return 0.0
+
+        ws = self._ws_factory(url, timeout=10.0)
         self._ws = ws
         connected_at: float | None = None
         try:
             await ws.connect()
+            if not self._enabled or self._config_gen != expected_gen:
+                return 0.0
             hello = await ws.recv_json(timeout=10.0)
+            if not self._enabled or self._config_gen != expected_gen:
+                return 0.0
             if not isinstance(hello, dict) or hello.get("op") != 0:
                 raise RuntimeError("OBS did not send Hello frame")
-            identify = build_identify_message(hello.get("d") or {}, self._password)
+            identify = build_identify_message(hello.get("d") or {}, password)
             await ws.send_json(identify)
+            if not self._enabled or self._config_gen != expected_gen:
+                return 0.0
             identified = await ws.recv_json(timeout=10.0)
+            if not self._enabled or self._config_gen != expected_gen:
+                return 0.0
             if not isinstance(identified, dict) or identified.get("op") != 2:
                 raise RuntimeError("OBS authentication or identification failed")
 
@@ -413,41 +457,51 @@ class ObsAdapter:
                 ("GetRecordStatus", None),
                 ("GetSceneList", None),
                 *(
-                    (("GetInputMute", {"inputName": self._mic_input}),)
-                    if self._mic_input
+                    (("GetInputMute", {"inputName": mic_input}),)
+                    if mic_input
                     else ()
                 ),
             ):
+                if not self._enabled or self._config_gen != expected_gen or ws.closed:
+                    return (time.monotonic() - connected_at) if connected_at is not None else 0.0
                 req_id = uuid.uuid4().hex
                 payload: dict[str, Any] = {"op": 6, "d": {"requestType": req_type, "requestId": req_id}}
                 if req_data:
                     payload["d"]["requestData"] = req_data
                 await ws.send_json(payload)
 
-            while self._enabled and not ws.closed:
+            while self._enabled and self._config_gen == expected_gen and not ws.closed:
                 try:
                     msg = await ws.recv_json(timeout=self._heartbeat_interval)
                 except asyncio.TimeoutError:
                     # Quiet connection: probe liveness with a WebSocket Ping instead of disconnecting.
-                    if not self._enabled or ws.closed:
+                    if not self._enabled or self._config_gen != expected_gen or ws.closed:
                         break
                     await ws.send_ping(b"omapill")
+                    if not self._enabled or self._config_gen != expected_gen or ws.closed:
+                        break
                     reply = await ws.recv_json(timeout=self._pong_timeout, return_on_pong=True)
+                    if not self._enabled or self._config_gen != expected_gen:
+                        break
                     if reply is PONG_SENTINEL:
                         continue
                     if reply is None:
                         break
                     self.handle_message(reply)
                     continue
+                if not self._enabled or self._config_gen != expected_gen:
+                    break
                 if msg is None:
                     break
                 self.handle_message(msg)
             return (time.monotonic() - connected_at) if connected_at is not None else 0.0
         finally:
             await ws.close()
-            self._ws = None
-            self._reset_disconnected()
-            self._notify()
+            if self._ws is ws:
+                self._ws = None
+                if self._config_gen == expected_gen or not self._enabled:
+                    self._reset_disconnected()
+                    self._notify()
 
     async def run_forever(self) -> None:
         """Main background task: sleeps completely on ``_enabled_event`` when disabled."""
@@ -458,8 +512,10 @@ class ObsAdapter:
                 await self._enabled_event.wait()
                 continue
             gen = self._config_gen
+            conn_task = asyncio.create_task(self._connect_and_listen())
+            self._conn_task = conn_task
             try:
-                uptime = await self._connect_and_listen()
+                uptime = await conn_task
                 if uptime >= STABLE_CONNECTION_SECONDS:
                     backoff = 1.0
                 elif self._enabled and self._config_gen == gen:
@@ -467,6 +523,17 @@ class ObsAdapter:
                     await asyncio.sleep(backoff)
                     backoff = min(30.0, backoff * 2.0)
             except asyncio.CancelledError:
+                if not conn_task.done():
+                    conn_task.cancel()
+                    try:
+                        await conn_task
+                    except asyncio.CancelledError:
+                        pass
+                # Distinguish reconfiguration cancellation from outer task cancellation.
+                cur = asyncio.current_task()
+                if self._config_gen != gen and not (cur is not None and cur.cancelling()):
+                    backoff = 1.0
+                    continue
                 if self._ws is not None:
                     await self._ws.close()
                 raise
@@ -476,7 +543,10 @@ class ObsAdapter:
                     self.state["connected"] = False
                     self.state["error"] = type(exc).__name__
                     self._notify()
-                if not self._enabled:
+                if not self._enabled or self._config_gen != gen:
                     continue
                 await asyncio.sleep(backoff)
                 backoff = min(30.0, backoff * 2.0)
+            finally:
+                if self._conn_task is conn_task:
+                    self._conn_task = None
