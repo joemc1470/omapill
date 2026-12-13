@@ -1,12 +1,10 @@
 import QtQuick
 import QtQuick.Controls as C
 import qs.Commons
+import qs.Commons as Commons
 
 // Quick add (Alt+Shift+Space, or + on the Calendar card): OmaCal's new-event form as an
-// island mode. Days and times are typed loosely ("fri", "next mon", "3 oct"; "9", "930",
-// "9:30pm", "21.30"; an end before the start is the next morning). The bridge parses
-// (calmodel.validate_event) so the preview and the created event always agree.
-// Keys: Tab/Shift+Tab fields · Up/Down in a time ±15 min, in the day ±1 day ·
+// island mode. Keys: Tab/Shift+Tab fields · Up/Down ±15 min or ±1 day ·
 // Alt+←/→ calendar · Alt+↑/↓ reminder · Alt+A all day · Enter add · Esc cancel.
 Item {
     id: root
@@ -18,7 +16,7 @@ Item {
     readonly property bool canWrite: !!snapshot.calendarCanWrite
     readonly property var calendars: ((snapshot.calendarView || {}).calendars || []).filter(c => c.writable)
     readonly property var reminders: [["", "Default reminder"], ["10m", "10 min before"], ["30m", "30 min before"], ["1h", "1 hour before"], ["1d", "1 day before"]]
-    readonly property color accent: Color.accent
+    readonly property color accent: Commons.Color.accent
     property int calendarIndex: 0
     property int reminderIndex: 0
     property bool allDay: false
@@ -52,7 +50,6 @@ Item {
         const h = Math.floor(m / 60), mm = String(m % 60).padStart(2, "0");
         return (h % 12 || 12) + ":" + mm + (h < 12 ? "am" : "pm");
     }
-    // Up/Down in a time: move to the next/previous 15-minute mark (OmaCal's nudgeClock).
     function nudge(field, delta) {
         const t = /^(\d{1,2})(?:[:.h]?(\d{2}))?\s*(a|am|p|pm)?$/i.exec(field.text.trim());
         let minutes = 9 * 60;
@@ -72,7 +69,7 @@ Item {
         if (!base && dayField.text !== "tomorrow") return;
         const d = new Date((base || today) + "T12:00:00");
         d.setDate(d.getDate() + delta + (dayField.text === "tomorrow" ? 1 : 0));
-        dayField.text = Qt.formatDate(d, "yyyy-MM-dd");
+        dayField.text = d.toLocaleDateString(Qt.locale("en_US"), "yyyy-MM-dd");
     }
     function refreshPreview() { previewTimer.restart(); }
     function submit() {
@@ -111,13 +108,12 @@ Item {
     Keys.onEnterPressed: submit()
     Keys.onEscapePressed: closeRequested()
 
-    // Header
     Row {
         x: 26; y: 8; height: 26; spacing: 7
         Glyph { text: "edit_calendar"; size: 16; color: root.accent; anchors.verticalCenter: parent.verticalCenter }
         IslandText { text: "New event"; font.pixelSize: 12; font.weight: Font.DemiBold; anchors.verticalCenter: parent.verticalCenter }
     }
-    IconButton { x: parent.width - 26 - width; y: 8; icon: "close"; size: 26; iconSize: 16; tint: "#8e8e93"; Accessible.name: "Cancel"; onClicked: root.closeRequested() }
+    IconButton { x: parent.width - 26 - width; y: 8; icon: "close"; size: 26; iconSize: 16; tint: Commons.Color.muted; Accessible.name: "Cancel"; onClicked: root.closeRequested() }
 
     Column {
         x: 26; y: 40
@@ -135,7 +131,7 @@ Item {
             IslandField {
                 ring: root.accent; onSubmit: root.submit(); onCancel: root.closeRequested(); onEdited: root.refreshPreview()
                 id: dayField; width: 132; label: "DAY"; placeholderText: "fri, 3 oct"
-                KeyNavigation.tab: startField
+                KeyNavigation.tab: root.allDay ? endField : startField
                 Keys.onUpPressed: { root.nudgeDay(-1); root.refreshPreview(); }
                 Keys.onDownPressed: { root.nudgeDay(1); root.refreshPreview(); }
             }
@@ -153,8 +149,11 @@ Item {
                 Keys.onUpPressed: { if (!root.allDay) { root.nudge(endField, -15); root.refreshPreview(); } }
                 Keys.onDownPressed: { if (!root.allDay) { root.nudge(endField, 15); root.refreshPreview(); } }
             }
-            IslandField { ring: root.accent; onSubmit: root.submit(); onCancel: root.closeRequested(); onEdited: root.refreshPreview()
-                id: placeField; width: parent.width - x; label: "PLACE"; placeholderText: "optional"; KeyNavigation.tab: titleField }
+            IslandField {
+                ring: root.accent; onSubmit: root.submit(); onCancel: root.closeRequested(); onEdited: root.refreshPreview()
+                id: placeField; width: parent.width - x; label: "PLACE"; placeholderText: "optional"
+                KeyNavigation.tab: titleField
+            }
         }
         Row {
             width: parent.width; spacing: 6; height: 28
