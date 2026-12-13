@@ -1,4 +1,5 @@
 import QtQuick
+import qs.Commons as Commons
 
 // iMessage live activity (from Blip's allowlisted toasts): avatar, sender, preview.
 Item {
@@ -6,6 +7,7 @@ Item {
     property var message: null
     readonly property int preferredWidth: 420
     readonly property int preferredHeight: 84
+    readonly property int cornerRadius: 34
     signal openRequested(string chat)
     function initials(name) {
         const lead = w => { for (const c of w) if (c.toUpperCase() !== c.toLowerCase() || (c >= "0" && c <= "9")) return c; return ""; };
@@ -38,7 +40,7 @@ Item {
         Text {
             width: parent.width
             text: root.message?.text || ""
-            color: "#d1d1d6"; font.family: "Noto Sans"; font.pixelSize: 12
+            color: "#d1d1d6"; font.family: Commons.Style.font.family; font.pixelSize: 12
             wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
             textFormat: Text.PlainText
         }

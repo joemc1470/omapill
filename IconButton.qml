@@ -1,4 +1,6 @@
 import QtQuick
+import qs.Commons
+import qs.Commons as Commons
 
 // Round, borderless icon button in the Droppy style.
 Item {
@@ -10,7 +12,7 @@ Item {
     property color tint: "#f5f5f7"
     property color fill: "transparent"
     property bool active: false
-    property color activeTint: "#ff9f0a"
+    property color activeTint: Commons.Color.accent
     property bool filled: true
     signal clicked()
     implicitWidth: label ? row.implicitWidth + 20 : size
@@ -26,8 +28,8 @@ Item {
         radius: height / 2
         color: mouse.pressed ? Qt.rgba(1, 1, 1, 0.22) : (mouse.containsMouse ? Qt.rgba(1, 1, 1, 0.12) : root.fill)
         border.width: root.activeFocus ? 1 : 0
-        border.color: "#ff9f0a"
-        Behavior on color { ColorAnimation { duration: 120 } }
+        border.color: Commons.Color.accent
+        Behavior on color { ColorAnimation { duration: Style.duration(120) } }
     }
     Row {
         id: row
@@ -36,8 +38,8 @@ Item {
         Glyph { text: root.icon; size: root.iconSize; filled: root.filled; color: root.active ? root.activeTint : root.tint; visible: root.icon !== ""; anchors.verticalCenter: parent.verticalCenter }
         IslandText { text: root.label; visible: root.label !== ""; font.pixelSize: 11; font.weight: Font.Medium; color: root.active ? root.activeTint : root.tint; anchors.verticalCenter: parent.verticalCenter }
     }
-    scale: mouse.pressed ? 0.9 : 1
-    Behavior on scale { NumberAnimation { duration: 110; easing.type: Easing.OutCubic } }
+    scale: mouse.pressed ? 0.92 : 1
+    Behavior on scale { NumberAnimation { duration: Style.duration(110); easing.type: Easing.OutCubic } }
     MouseArea {
         id: mouse
         anchors.fill: parent

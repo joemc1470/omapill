@@ -1,13 +1,14 @@
 import QtQuick
+import qs.Commons
 
-// NotchView's greeting: a glowing handwritten "hello", drawn stroke by stroke.
+// NotchView's greeting (opt-in, off by default): a glowing handwritten "hello".
 Item {
     id: root
     property color accent: "#9fb4ff"
     readonly property int preferredWidth: 340
     readonly property int preferredHeight: 128
     readonly property int cornerRadius: 34
-    readonly property int drawMs: 2300
+    readonly property int drawMs: Style.duration(2300)
     readonly property int duration: drawMs + 1300
     property real progress: 0
     // One continuous cursive stroke in a 160x80 box (cubic Bézier segments: [x1,y1,x2,y2,x,y]).
@@ -39,8 +40,11 @@ Item {
         }
         return pts;
     }
-    function play() { progress = 0; draw.restart(); }
-    NumberAnimation on progress { id: draw; running: false; from: 0; to: 1; duration: root.drawMs; easing.type: Easing.InOutSine }
+    function play() {
+        if (drawMs <= 0) { progress = 1; canvas.requestPaint(); return; }
+        progress = 0; draw.restart();
+    }
+    NumberAnimation on progress { id: draw; running: false; from: 0; to: 1; duration: root.drawMs; easing.type: Easing.OutCubic }
     onProgressChanged: canvas.requestPaint()
 
     Canvas {
@@ -61,7 +65,6 @@ Item {
             ctx.beginPath();
             ctx.moveTo(root.points[0][0], root.points[0][1]);
             for (let i = 1; i < n; i++) ctx.lineTo(root.points[i][0], root.points[i][1]);
-            // glow pass, then the bright core
             ctx.shadowColor = Qt.rgba(root.accent.r, root.accent.g, root.accent.b, 0.9);
             ctx.shadowBlur = 16;
             ctx.strokeStyle = Qt.rgba(0.85, 0.9, 1, 0.55);

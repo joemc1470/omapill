@@ -1,4 +1,5 @@
 import QtQuick
+import qs.Commons
 
 // NotchView-style volume/brightness meter: icon · segmented tick meter · percent.
 Item {
@@ -13,7 +14,7 @@ Item {
     readonly property int cornerRadius: 26
     readonly property int ticks: 40
     property real shown: value
-    Behavior on shown { NumberAnimation { duration: 140; easing.type: Easing.OutCubic } }
+    Behavior on shown { NumberAnimation { duration: Style.duration(140); easing.type: Easing.OutCubic } }
     readonly property real level: muted ? 0 : Math.max(0, Math.min(100, shown)) / 100
     function mix(a, b, t) { return Qt.rgba(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1); }
     readonly property color cool: "#f2f2f7"
@@ -58,7 +59,7 @@ Item {
                 readonly property bool lit: (index + 0.5) / root.ticks <= root.level
                 width: 4; height: 16; radius: 2
                 color: lit ? root.mix(root.cool, root.warm, root.level > 0 ? Math.pow(index / Math.max(1, root.ticks * root.level), 1.6) : 0) : "#2c2c2e"
-                Behavior on color { ColorAnimation { duration: 90 } }
+                Behavior on color { ColorAnimation { duration: Style.duration(90) } }
             }
         }
     }
