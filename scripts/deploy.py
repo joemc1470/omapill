@@ -344,6 +344,8 @@ def _remote_post_sync_script(
             '  if OUT=$(omarchy-shell shell reloadPlugins 2>&1); then',
             '    case "$OUT" in *"Function not found"*) OUT=$(omarchy-shell shell rescanPlugins 2>&1) || true ;; esac',
             '    RELOAD_STATE="ok"',
+            '  elif printf "%s" "$OUT" | grep -q "Function not found" && OUT2=$(omarchy-shell shell rescanPlugins 2>&1); then',
+            '    RELOAD_STATE="ok"',
             '  else',
             '    RELOAD_STATE="failed"',
             '    RELOAD_NOTE="omarchy-shell reloadPlugins failed: ${OUT}"',
