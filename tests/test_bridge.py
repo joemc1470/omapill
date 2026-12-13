@@ -31,8 +31,12 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_socket_roundtrip(self):
         waiter = asyncio.create_task(rpc("approval.wait", {"provider": "Claude", "session": "test-session", "details": {"command": "echo fixture"}}))
         record = await self.pending()
-        # Other RPC traffic remains responsive while approval waits.
-        status = await rpc("status"); self.assertEqual(status["approvals"][0]["session"], "test-session")
+        # Other RPC traffic remains responsive while approval waits (socket status redacts sensitive fields).
+        status = await rpc("status")
+        self.assertEqual(status["pendingApprovalsCount"], 1)
+        self.assertEqual(status["approvals"][0]["provider"], "Claude")
+        self.assertNotIn("session", status["approvals"][0])
+        self.assertNotIn("details", status["approvals"][0])
         await self.bridge.dispatch("approval.resolve", {"id": record["id"], "fingerprint": record["fingerprint"], "decision": "allow"})
         self.assertEqual(await waiter, "allow")
         self.assertEqual((await rpc("status"))["approvals"], [])

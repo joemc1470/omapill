@@ -72,6 +72,16 @@ def safe_url(value: str) -> str:
         raise ValueError("A valid HTTPS link is required")
     return value
 
+class CommandError(RuntimeError):
+    """Subprocess failure carrying returncode, stdout, and stderr."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str = "", stderr: str = ""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
 async def run(*args, data=None, timeout=15, check=True):
     process = await asyncio.create_subprocess_exec(*[str(a) for a in args],
         stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
@@ -83,9 +93,16 @@ async def run(*args, data=None, timeout=15, check=True):
             process.kill()
         await process.wait()
         raise
+    out_text = out.decode(errors="replace").strip()
+    err_text = err.decode(errors="replace").strip()
     if check and process.returncode:
-        raise RuntimeError(err.decode(errors="replace").strip()[:400] or f"{args[0]} failed")
-    return out.decode(errors="replace").strip()
+        raise CommandError(
+            err_text[:400] or f"{args[0]} failed",
+            returncode=process.returncode,
+            stdout=out_text,
+            stderr=err_text,
+        )
+    return out_text
 
 async def rpc(op, data=None, timeout=20):
     reader, writer = await asyncio.open_unix_connection(str(socket_path()), limit=MAX_MESSAGE)

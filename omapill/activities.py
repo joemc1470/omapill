@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import copy
 import math
+import os
 import re
 import shutil
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .common import run
@@ -12,6 +14,12 @@ from .common import run
 VALID_AGENTS = ("claude", "codex", "agy", "juno", "izzy")
 VALID_AGENT_STATES = ("idle", "working", "waiting", "alert")
 VALID_MODES = ("coding", "streaming", "meeting", "focus")
+
+RESERVED_INTERNAL_SOURCES = frozenset({
+    "obs", "homelab", "dictation", "fleet", "mode", "downloads", "calendar", "system", "internal",
+})
+EXTERNAL_ALLOWED_CLICK_OPS = frozenset({"shelf.open", "window.focus"})
+_SAFE_WINDOW_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{1,16}$")
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 SAFE_OP_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -165,10 +173,25 @@ class ActivityManager:
     def _now(self, now: float | None = None) -> float:
         return self._clock() if now is None else float(now)
 
+    def _is_reserved_name(self, value: str) -> bool:
+        low = value.strip().lower()
+        if low in RESERVED_INTERNAL_SOURCES:
+            return True
+        for prefix in RESERVED_INTERNAL_SOURCES:
+            if low.startswith((prefix + ".", prefix + ":", prefix + "/", prefix + "-", prefix + "_")):
+                return True
+        return False
+
     # ------------------------------------------------------------------
     # Generic Live Activities
     # ------------------------------------------------------------------
-    def set_activity(self, payload: dict[str, Any], now: float | None = None) -> dict[str, Any]:
+    def set_activity(
+        self,
+        payload: dict[str, Any],
+        now: float | None = None,
+        *,
+        trusted: bool = True,
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             raise ValueError("Activity payload must be a dict")
         activity_id = _clean_text(payload.get("id"), 128, "id", required=True)
@@ -176,6 +199,15 @@ class ActivityManager:
             raise ValueError("Invalid activity id")
 
         source = _clean_text(payload.get("source", "external"), 64, "source") or "external"
+        if not trusted:
+            if self._is_reserved_name(source):
+                raise ValueError(f"Reserved internal activity source: {source!r}")
+            if self._is_reserved_name(activity_id):
+                raise ValueError(f"Reserved internal activity id: {activity_id!r}")
+            existing = self._activities.get(activity_id)
+            if existing is not None and existing.get("trusted"):
+                raise ValueError(f"Cannot overwrite internal activity: {activity_id!r}")
+
         icon = _clean_text(payload.get("icon", ""), 64, "icon")
         label = _clean_text(payload.get("label"), 120, "label", required=True)
         sublabel = _clean_text(payload.get("sublabel", ""), 200, "sublabel")
@@ -200,20 +232,37 @@ class ActivityManager:
                 raise ValueError("click_args must be a dict or None")
             click_args = copy.deepcopy(raw_click_args)
 
+        if not trusted and click_op is not None:
+            if click_op not in EXTERNAL_ALLOWED_CLICK_OPS:
+                raise ValueError(f"External activity click_op is not permitted: {click_op!r}")
+            if click_op == "window.focus":
+                addr = str((click_args or {}).get("address") or (click_args or {}).get("windowAddr") or "").strip()
+                if not _SAFE_WINDOW_ADDR_RE.fullmatch(addr):
+                    raise ValueError("External window.focus activity requires a valid hex address")
+                click_args = {"address": addr}
+            elif click_op == "shelf.open":
+                card = _clean_text((click_args or {}).get("card", ""), 40, "card")
+                click_args = {"card": card} if card else {}
+
         ts = self._now(now)
         self.prune_expired(now=ts, _notify=False)
 
         if activity_id not in self._activities and len(self._activities) >= MAX_ACTIVITIES:
-            # Evict lowest-priority oldest entry so unbounded callers cannot exhaust memory.
-            victim = min(
-                self._activities.values(),
-                key=lambda item: (item["priority"], item["updated_at"]),
+            # Evict lowest-priority oldest entry; untrusted callers cannot evict trusted entries.
+            pool = (
+                list(self._activities.values())
+                if trusted
+                else [item for item in self._activities.values() if not item.get("trusted")]
             )
+            if not pool:
+                raise ValueError("Activity queue full")
+            victim = min(pool, key=lambda item: (item["priority"], item["updated_at"]))
             self._activities.pop(victim["id"], None)
 
         record = {
             "id": activity_id,
             "source": source,
+            "trusted": bool(trusted),
             "icon": icon,
             "label": label,
             "sublabel": sublabel,
@@ -230,19 +279,38 @@ class ActivityManager:
         self._notify()
         return copy.deepcopy(record)
 
-    def clear_activity(self, activity_id: str) -> bool:
+    def get_activity(self, activity_id: str, now: float | None = None) -> dict[str, Any] | None:
+        if not isinstance(activity_id, str) or not activity_id.strip():
+            return None
+        ts = self._now(now)
+        self.prune_expired(now=ts, _notify=False)
+        item = self._activities.get(activity_id.strip())
+        return copy.deepcopy(item) if item is not None else None
+
+    def clear_activity(self, activity_id: str, *, trusted: bool = True) -> bool:
         if not isinstance(activity_id, str):
             return False
-        removed = self._activities.pop(activity_id.strip(), None) is not None
+        key = activity_id.strip()
+        existing = self._activities.get(key)
+        if existing is None:
+            return False
+        if not trusted and existing.get("trusted"):
+            raise ValueError(f"Cannot clear internal activity: {key!r}")
+        removed = self._activities.pop(key, None) is not None
         if removed:
             self._notify()
         return removed
 
-    def clear_source(self, source: str) -> int:
+    def clear_source(self, source: str, *, trusted: bool = True) -> int:
         if not isinstance(source, str):
             return 0
         target = source.strip()
-        ids = [aid for aid, item in self._activities.items() if item.get("source") == target]
+        if not trusted and self._is_reserved_name(target):
+            raise ValueError(f"Cannot clear internal activity source: {target!r}")
+        ids = [
+            aid for aid, item in self._activities.items()
+            if item.get("source") == target and (trusted or not item.get("trusted"))
+        ]
         for aid in ids:
             self._activities.pop(aid, None)
         if ids:
@@ -484,21 +552,50 @@ async def apply_system_dnd(
     *,
     runner=run,
     which: Callable[[str], str | None] = shutil.which,
+    shell_path: str | Path | None = None,
 ) -> bool:
-    """Safely toggle system Do-Not-Disturb via ``omarchy-dnd`` or ``makoctl``.
+    """Safely toggle system Do-Not-Disturb via Omarchy notifications IPC, ``omarchy-dnd``, or ``makoctl``.
 
-    Never uses shell strings and returns ``False`` cleanly when no DND tool exists.
+    Never uses shell strings and returns ``False`` cleanly when no DND tool succeeds.
     """
     flag = bool(enabled)
+    desired = "on" if flag else "off"
+
+    # 1. Native Omarchy shell notifications IPC (qs -p <omarchy>/shell ipc call notifications setDnd on/off)
+    if which("qs"):
+        shell = Path(shell_path) if shell_path is not None else (
+            Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell"
+        )
+        if (shell / "plugins" / "notifications" / "Service.qml").is_file():
+            try:
+                out = await runner(
+                    "qs", "-p", str(shell), "ipc", "call", "notifications", "setDnd", desired,
+                    timeout=5, check=False,
+                )
+                if isinstance(out, str) and out.strip().lower() == desired:
+                    return True
+            except Exception:
+                pass
+
+    # 2. Standalone omarchy-dnd wrapper if present
     if which("omarchy-dnd"):
-        await runner("omarchy-dnd", "on" if flag else "off", timeout=5, check=False)
-        return True
+        try:
+            await runner("omarchy-dnd", desired, timeout=5, check=False)
+            return True
+        except Exception:
+            return False
+
+    # 3. Legacy makoctl fallback
     if which("makoctl"):
         args = ("makoctl", "mode", "-a", "do-not-disturb") if flag else (
             "makoctl", "mode", "-r", "do-not-disturb"
         )
-        await runner(*args, timeout=5, check=False)
-        return True
+        try:
+            await runner(*args, timeout=5, check=False)
+            return True
+        except Exception:
+            return False
+
     return False
 
 
@@ -525,6 +622,7 @@ class ModeManager:
         self.auto_source: str | None = None
         self.auto_switch_enabled: bool = bool(auto_switch_enabled)
         self.dnd_active: bool = bool(self._presets[initial_mode]["dnd"])
+        self.dnd_applied: bool = False
         self._on_change = on_change
         self._dnd_handler = dnd_handler
 
@@ -632,9 +730,14 @@ class ModeManager:
         if self._dnd_handler is not None:
             result = self._dnd_handler(self.dnd_active)
             if hasattr(result, "__await__"):
-                return bool(await result)
-            return bool(result)
-        return await apply_system_dnd(self.dnd_active, runner=runner, which=which)
+                applied = bool(await result)
+            else:
+                applied = bool(result)
+            self.dnd_applied = applied
+            return applied
+        applied = await apply_system_dnd(self.dnd_active, runner=runner, which=which)
+        self.dnd_applied = bool(applied)
+        return self.dnd_applied
 
     def snapshot(self) -> dict[str, Any]:
         preset = copy.deepcopy(self._presets[self.current])
@@ -645,6 +748,7 @@ class ModeManager:
             "autoSource": self.auto_source,
             "autoSwitchEnabled": self.auto_switch_enabled,
             "dnd": self.dnd_active,
+            "dndApplied": self.dnd_applied,
             "preset": preset,
             "availableModes": list(VALID_MODES),
         }

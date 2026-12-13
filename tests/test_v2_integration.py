@@ -68,19 +68,20 @@ class V2BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 "progress": 0.45,
                 "tint": "cyan",
                 "priority": 80,
-                "click_op": "mode.set",
-                "click_args": {"mode": "focus"},
+                "click_op": "shelf.open",
+                "click_args": {"card": "agents"},
             },
         )
         self.assertEqual(rec["id"], "build.w2")
+        self.assertFalse(rec["trusted"])
 
         snap = self.bridge.snapshot()
         self.assertEqual(len(snap["activities"]["items"]), 1)
         top = snap["activities"]["top"]
         self.assertEqual(top["id"], "build.w2")
         self.assertEqual(top["label"], "Building v2")
-        self.assertEqual(top["clickOp"], "mode.set")
-        self.assertEqual(top["clickArgs"], {"mode": "focus"})
+        self.assertEqual(top["clickOp"], "shelf.open")
+        self.assertEqual(top["clickArgs"], {"card": "agents"})
 
         self.assertEqual(len(self.emitted), 1)
         self.assertEqual(self.emitted[0]["type"], "delta")
@@ -281,13 +282,22 @@ class V2BridgeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await self.bridge.dispatch("window.focus", {"address": "0x1; rm -rf /"})
 
-        # activity.click over trusted stdin
+        # activity.click over trusted stdin: untrusted socket activity can only run read-only navigation
         await rpc(
             "activity.set",
-            {"id": "custom.1", "label": "Switch", "click_op": "mode.set", "click_args": {"mode": "focus"}},
+            {"id": "custom.1", "label": "Open Agents", "click_op": "shelf.open", "click_args": {"card": "agents"}},
+        )
+        nav_res = await self.bridge.dispatch("activity.click", {"id": "custom.1"})
+        self.assertEqual(nav_res["action"], "shelf.open")
+        self.assertEqual(nav_res["card"], "agents")
+
+        # Trusted bridge-created activity can invoke privileged actions server-side by ID
+        self.bridge.activities.set_activity(
+            {"id": "mode.switch", "source": "mode", "label": "Focus", "click_op": "mode.set", "click_args": {"mode": "focus"}},
+            trusted=True,
         )
         self.bridge.modes._dnd_handler = lambda _flag: True
-        click_res = await self.bridge.dispatch("activity.click", {"id": "custom.1"})
+        click_res = await self.bridge.dispatch("activity.click", {"id": "mode.switch"})
         self.assertEqual(click_res["active"], "focus")
 
     async def test_disabled_adapters_sleep_with_zero_polls_and_noop_emits_zero_deltas(self):

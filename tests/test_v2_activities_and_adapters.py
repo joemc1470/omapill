@@ -462,12 +462,13 @@ class HomelabAdapterTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
 
-        # Configure enabled with token (must never leak in snapshot)
+        # Configure enabled with token over Tailscale HTTP (requires explicit haAllowInsecureLan=True)
         ha.configure({
             "homelab": True,
             "haUrl": "http://100.64.0.10:8123",
             "haToken": "ha-secret-token-xyz",
             "haUseKeyring": False,
+            "haAllowInsecureLan": True,
         })
         self.assertNotIn("ha-secret-token-xyz", json.dumps(ha.snapshot()))
 
@@ -591,7 +592,7 @@ class DropActionsTests(unittest.IsolatedAsyncioTestCase):
         ids_3d = {a["id"] for a in res_3d["actions"]}
         self.assertIn("print3d.open_slicer", ids_3d)
         self.assertIn("print3d.send_x13", ids_3d)
-        self.assertIn("print3d.upload_printer", ids_3d)
+        self.assertNotIn("print3d.upload_printer", ids_3d)
 
         res_multi = classify_dropped_files([str(img), str(txt)], pinned_targets=["x13", "p14"], which=fake_which)
         self.assertIn("multi.zip_copy", {a["id"] for a in res_multi["actions"]})
@@ -728,17 +729,26 @@ class DeployInstallIntegrateTests(unittest.TestCase):
             self.assertIn("--delete", local_res["commands"][0])
             self.assertTrue(any("x13:~/" in " ".join(c) for c in remote_res["commands"]))
 
-            # Backup pruning keeps last 3
+            # Backup pruning keeps last 3 managed backups and never touches unrelated entries
             backups = tmp_path / "backups"
             backups.mkdir()
+            (backups / "keep-unrelated.txt").write_text("important")
             for i in range(6):
-                d = backups / f"1000000{i}"
+                d = backups / f"omapill-backup-20261213T00000{i}Z"
                 d.mkdir()
                 os.utime(d, (1000 + i, 1000 + i))
             removed = deploy.prune_backups(backups, keep=3)
             self.assertEqual(len(removed), 3)
             remaining = sorted(p.name for p in backups.iterdir())
-            self.assertEqual(remaining, ["10000003", "10000004", "10000005"])
+            self.assertEqual(
+                remaining,
+                [
+                    "keep-unrelated.txt",
+                    "omapill-backup-20261213T000003Z",
+                    "omapill-backup-20261213T000004Z",
+                    "omapill-backup-20261213T000005Z",
+                ],
+            )
 
             # Doctor detects version skew between local/x13 and p14
             local_manifest = tmp_path / deploy.PLUGIN_REL / "manifest.json"
@@ -746,7 +756,7 @@ class DeployInstallIntegrateTests(unittest.TestCase):
             local_manifest.write_text(json.dumps({"gitSha": "deadbeef1234", "deployedAt": "2026-12-13T05:00:00Z"}))
 
             def fake_ssh(cmd, **kwargs):
-                host = cmd[cmd.index("--") - 1]
+                host = cmd[cmd.index("--") + 1]
                 sha = "deadbeef1234" if host == "x13" else "0000oldsha00"
                 return MagicMock(returncode=0, stdout=json.dumps({"gitSha": sha, "deployedAt": "2026-12-12T01:00:00Z"}), stderr="")
 

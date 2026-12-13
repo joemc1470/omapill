@@ -30,14 +30,23 @@ class Approvals:
         if len(details) > 256 * 1024:
             raise ValueError("Request too large to review in OmaPill; use the agent UI")
         identity = uuid.uuid4().hex
+        now = time.time()
+        raw_details = data.get("details")
+        tool_name = ""
+        if isinstance(raw_details, dict) and isinstance(raw_details.get("tool"), str):
+            tool_name = raw_details["tool"].strip()[:64]
+        elif isinstance(data.get("title"), str):
+            tool_name = data["title"].strip()[:64]
         record = {
             "id": identity,
             "provider": provider,
             "session": str(data["session"]),
             "title": str(data.get("title", "Permission requested")),
+            "tool": tool_name,
             "cwd": str(data.get("cwd", "")),
             "details": details,
-            "expires": time.time() + min(300, max(1, timeout)),
+            "createdAt": now,
+            "expires": now + min(300, max(1, timeout)),
         }
         record["fingerprint"] = hashlib.sha256(json.dumps(record, sort_keys=True).encode()).hexdigest()
         self.pending[identity] = (record, asyncio.get_running_loop().create_future())

@@ -71,7 +71,7 @@ Card {
                     id: col
                     width: flick.width - 6
                     spacing: 4
-                    PillText { width: parent.width; visible: !card.filtered.length; text: card.snapshot.clipboardStatus || "Recent entries stay in memory. Pins are encrypted in your keyring."; font.pixelSize: 10; color: Commons.Color.muted }
+                    PillText { width: parent.width; visible: !card.filtered.length; text: card.snapshot.clipboardStatus || "Recent large items use a private temp cache; pins are encrypted with your keyring."; font.pixelSize: 10; color: Commons.Color.muted }
                     Repeater {
                         model: card.filtered
                         Rectangle {

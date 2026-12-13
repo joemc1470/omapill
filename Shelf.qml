@@ -159,7 +159,7 @@ Item {
     function fitsAt(id, col, row) {
         const u = unitsOf(id);
         const effW = Math.max(1, Math.min(u.w, cols));
-        if (col < 0 || row < 0 || col + effW > cols) return {ok: false, swapWith: null};
+        if (col < 0 || row < 0 || col + effW > cols) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
         const occupants = new Set();
         for (const p of placed.cards) {
             if (p.id === id) continue;
@@ -167,14 +167,28 @@ Item {
                 for (let er = 0; er < u.h; er++) for (let ec = 0; ec < effW; ec++)
                     if (p.col + dc === col + ec && p.row + dr === row + er) occupants.add(p.id);
         }
-        if (occupants.size === 0) return {ok: true, swapWith: null};
+        if (occupants.size === 0) return {ok: true, swapWith: null, targetCol: col, targetRow: row};
         if (occupants.size === 1) {
             const otherId = [...occupants][0];
-            const ou = unitsOf(otherId);
-            const otherEffW = Math.max(1, Math.min(ou.w, cols));
-            if (otherEffW === effW && ou.h === u.h) return {ok: true, swapWith: otherId};
+            const other = slotOf(otherId);
+            const current = slotOf(id);
+            if (other && current && other.w === effW && other.h === u.h && other.col + effW <= cols && current.col + other.w <= cols) {
+                const used = new Set();
+                for (const p of placed.cards) {
+                    let pc = p.col, pr = p.row, pw = p.w, ph = p.h;
+                    if (p.id === id) { pc = other.col; pr = other.row; pw = effW; ph = u.h; }
+                    else if (p.id === otherId) { pc = current.col; pr = current.row; }
+                    if (pc < 0 || pr < 0 || pc + pw > cols) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
+                    for (let dr = 0; dr < ph; dr++) for (let dc = 0; dc < pw; dc++) {
+                        const cell = (pc + dc) + "," + (pr + dr);
+                        if (used.has(cell)) return {ok: false, swapWith: null, targetCol: col, targetRow: row};
+                        used.add(cell);
+                    }
+                }
+                return {ok: true, swapWith: otherId, targetCol: other.col, targetRow: other.row};
+            }
         }
-        return {ok: false, swapWith: null};
+        return {ok: false, swapWith: null, targetCol: col, targetRow: row};
     }
 
     function saveLayout(next) {
@@ -187,8 +201,10 @@ Item {
         const fit = fitsAt(id, col, row);
         if (!fit.ok) return;
         const current = slotOf(id);
+        const destCol = fit.targetCol !== undefined ? fit.targetCol : col;
+        const destRow = fit.targetRow !== undefined ? fit.targetRow : row;
         const next = Object.assign({}, layout);
-        next[id] = [col, row, sizeOf(id)];
+        next[id] = [destCol, destRow, sizeOf(id)];
         if (fit.swapWith && current) next[fit.swapWith] = [current.col, current.row, sizeOf(fit.swapWith)];
         saveLayout(next);
     }
@@ -205,8 +221,10 @@ Item {
         if (!canMove(id, dcol, drow)) return;
         const spot = slotOf(id);
         const fit = fitsAt(id, spot.col + dcol, spot.row + drow);
+        const destCol = fit.targetCol !== undefined ? fit.targetCol : (spot.col + dcol);
+        const destRow = fit.targetRow !== undefined ? fit.targetRow : (spot.row + drow);
         const next = Object.assign({}, layout);
-        next[id] = [spot.col + dcol, spot.row + drow, sizeOf(id)];
+        next[id] = [destCol, destRow, sizeOf(id)];
         if (fit.swapWith) next[fit.swapWith] = [spot.col, spot.row, sizeOf(fit.swapWith)];
         saveLayout(next);
     }
@@ -478,7 +496,10 @@ Item {
                     id: cardLoader
                     required property var modelData
                     readonly property string cardId: modelData.id
-                    property string wantedSize: root.sizeOf(cardId)
+                    property string wantedSize: {
+                        const s = root.sizeOf(cardId);
+                        return (s === "w" && root.cols < 4) ? "m" : s;
+                    }
                     // Gate instantiation on shelf visibility so collapsed startup builds zero cards.
                     active: root.visible
                     x: modelData.x + (root.dragId === cardId ? dragArea.offsetX : 0)

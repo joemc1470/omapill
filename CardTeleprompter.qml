@@ -16,7 +16,12 @@ Card {
     property bool syncingText: false
 
     function decodeFileUri(uri) {
-        return decodeURIComponent(String(uri || "").replace(/^file:\/\//, ""));
+        const s = String(uri || "");
+        if (s.startsWith("file://")) {
+            try { return decodeURIComponent(s.replace(/^file:\/\//, "")); }
+            catch (e) { return s.replace(/^file:\/\//, ""); }
+        }
+        return s;
     }
     function loadFromUri(uri) {
         const path = decodeFileUri(uri);

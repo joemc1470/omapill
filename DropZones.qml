@@ -5,10 +5,12 @@ import qs.Commons as Commons
 
 // Smart File-Type DropZones:
 // - Sends ALL dropped files (files[], not just files[0]) to Taildrop + pinned peers (X13, P14, iPhone, Tower).
-// - Dynamically reveals contextual tiles by extension:
-//   * Images -> OCR to Clipboard
+// - Dynamically reveals contextual tiles aligned strictly with backend drop_actions.py:
+//   * Images (.png/.jpg/.jpeg/.webp) -> OCR to Clipboard
+//   * Strippable images (.png/.jpg/.jpeg, or .webp when exiftool/magick available) -> Strip EXIF
 //   * Multiple files -> Zip & Copy
-//   * .stl / .3mf -> Open in Slicer
+//   * .stl / .3mf / .obj -> Open in Slicer
+// - Shows completion/error feedback ONLY when the matching RPC callback resolves.
 // - Omarchy-native motion using Style.easeOut + Style.duration().
 Item {
     id: root
@@ -17,19 +19,27 @@ Item {
     property var urls: []
     property string hot: ""
     property string done: ""
+    property string pendingOp: ""
+    property string pendingKind: ""
+    property string errorText: ""
+    property bool stripAvailableFromBackend: false
     property var pickingFiles: []      // ALL dropped files waiting for a Taildrop target
     property bool targetTimedOut: false
     readonly property bool picking: pickingFiles.length > 0
-    readonly property bool busy: picking || done !== ""
+    readonly property bool working: pendingOp !== ""
+    readonly property bool busy: picking || working || done !== "" || errorText !== ""
 
     function extOf(u) {
-        const clean = decodeURIComponent(String(u || "")).split("?")[0].toLowerCase();
+        const raw = String(u || "");
+        const decoded = raw.startsWith("file://") ? decodeURIComponent(raw) : raw;
+        const clean = decoded.split("?")[0].toLowerCase();
         const dot = clean.lastIndexOf(".");
         return dot >= 0 ? clean.slice(dot) : "";
     }
-    readonly property bool hasImages: urls.some(u => [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"].indexOf(extOf(u)) >= 0)
+    readonly property bool hasImages: urls.some(u => [".png", ".jpg", ".jpeg", ".webp"].indexOf(extOf(u)) >= 0)
+    readonly property bool hasStripImages: urls.some(u => [".png", ".jpg", ".jpeg"].indexOf(extOf(u)) >= 0) || (hasImages && stripAvailableFromBackend)
     readonly property bool hasMulti: urls.length > 1
-    readonly property bool hasModels: urls.some(u => [".stl", ".3mf", ".obj", ".step"].indexOf(extOf(u)) >= 0)
+    readonly property bool hasModels: urls.some(u => [".stl", ".3mf", ".obj"].indexOf(extOf(u)) >= 0)
 
     readonly property var tilesModel: {
         const base = [
@@ -38,6 +48,7 @@ Item {
             {id: "taildrop", title: "Taildrop", sub: urls.length > 1 ? "Send " + urls.length + " files" : "Send to device", icon: "cell_tower", tint: "#64d2ff"}
         ];
         if (hasImages) base.push({id: "ocr", title: "OCR", sub: "Text to clipboard", icon: "document_scanner", tint: "#bf5af2"});
+        if (hasStripImages) base.push({id: "strip_compress", title: "Strip EXIF", sub: "Remove metadata", icon: "compress", tint: "#32d74b"});
         if (hasMulti) base.push({id: "zip", title: "Zip & Copy", sub: "Archive " + urls.length + " files", icon: "folder_zip", tint: "#ff9f0a"});
         if (hasModels) base.push({id: "slicer", title: "Slicer", sub: "Open 3D model", icon: "view_in_ar", tint: "#ff375f"});
         return base;
@@ -89,37 +100,80 @@ Item {
         ? decodeURIComponent(String(urls[0]).split("/").pop()) + (urls.length > 1 ? "  +" + (urls.length - 1) + " more" : "")
         : ""
 
-    function begin(list) { if (!busy) { urls = list.map(u => String(u)); } }
-    function reset() { urls = []; hot = ""; done = ""; pickingFiles = []; targetTimedOut = false; targetTimer.stop(); }
+    function begin(list) {
+        if (!busy) {
+            urls = list.map(u => String(u));
+            stripAvailableFromBackend = false;
+            if (service && urls.length) service.command("drop.classify", {files: urls});
+        }
+    }
+    function reset() {
+        urls = []; hot = ""; done = ""; pendingOp = ""; pendingKind = "";
+        errorText = ""; stripAvailableFromBackend = false;
+        pickingFiles = []; targetTimedOut = false; targetTimer.stop();
+    }
 
     function accept(kind, list) {
         const files = (list && list.length ? list : urls).map(u => String(u));
-        if (!service || !files.length) return;
+        if (!service || !files.length || working) return;
+        errorText = "";
+        done = "";
         if (kind === "tray") {
+            pendingOp = "files.add"; pendingKind = "tray";
+            holdRequested();
             service.command("files.add", {files: files});
-            done = "tray"; finished(1100);
         } else if (kind === "copy") {
+            pendingOp = "files.copyPaths"; pendingKind = "copy";
+            holdRequested();
             service.command("files.copyPaths", {files: files});
-            done = "copy"; finished(1100);
         } else if (kind === "taildrop") {
             pickingFiles = files;
             targetTimedOut = false;
             targetTimer.restart();
             service.command("taildrop.targets");
             holdRequested();
-        } else if (kind === "ocr" || kind === "zip" || kind === "slicer") {
+        } else if (kind === "ocr" || kind === "strip_compress" || kind === "zip" || kind === "slicer") {
+            pendingOp = "drop.action"; pendingKind = kind;
+            holdRequested();
             service.command("drop.action", {action: kind, files: files});
-            done = kind; finished(1200);
         }
     }
 
     function sendTaildrop(targetId) {
-        if (!service || !pickingFiles.length) return;
+        if (!service || !pickingFiles.length || working) return;
+        targetTimer.stop();
+        errorText = "";
+        done = "";
+        pendingOp = "drop.action"; pendingKind = "sent";
+        holdRequested();
         service.command("drop.action", {action: "taildrop", files: pickingFiles, target: targetId});
         pickingFiles = [];
-        targetTimer.stop();
-        done = "sent";
-        finished(1300);
+    }
+
+    Connections {
+        target: root.service
+        function onActionResult(action, result) {
+            if (action === "drop.classify" && result && Array.isArray(result.actions)) {
+                const stripAct = result.actions.find(a => a && a.id === "image.strip_compress");
+                root.stripAvailableFromBackend = !!(stripAct && stripAct.available);
+                return;
+            }
+            if (!root.pendingOp || action !== root.pendingOp) return;
+            const kind = root.pendingKind;
+            root.pendingOp = "";
+            root.pendingKind = "";
+            root.errorText = "";
+            root.done = kind;
+            root.finished(1200);
+        }
+        function onActionFailed(action, err) {
+            if (!root.pendingOp || action !== root.pendingOp) return;
+            root.pendingOp = "";
+            root.pendingKind = "";
+            root.done = "";
+            root.errorText = err || "Drop action failed";
+            root.finished(2400);
+        }
     }
 
     Timer {
@@ -135,14 +189,17 @@ Item {
     }
     IslandText {
         anchors.right: parent.right; anchors.rightMargin: 24; y: 14; height: 22
-        text: root.done === "tray" ? "Kept in the tray"
+        text: root.errorText !== "" ? root.errorText
+            : root.working ? "Working…"
+            : root.done === "tray" ? "Kept in the tray"
             : root.done === "copy" ? "Copied"
             : root.done === "ocr" ? "OCR copied"
+            : root.done === "strip_compress" ? "EXIF stripped"
             : root.done === "zip" ? "Zipped & copied"
-            : root.done === "slicer" ? "Opening in slicer…"
-            : root.done === "sent" ? "Sending…"
+            : root.done === "slicer" ? "Opened in slicer"
+            : root.done === "sent" ? "Sent via Taildrop"
             : (root.picking ? "Send " + root.pickingFiles.length + (root.pickingFiles.length === 1 ? " file" : " files") + " to…" : "Drop on a tile")
-        color: root.done ? "#30d158" : Commons.Color.muted; font.pixelSize: 11
+        color: root.errorText !== "" ? "#ff453a" : (root.done ? "#30d158" : Commons.Color.muted); font.pixelSize: 11
     }
 
     Row {
@@ -198,7 +255,7 @@ Item {
                 }
                 MouseArea {
                     id: tileMouse; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                    enabled: root.urls.length > 0 && !root.done
+                    enabled: root.urls.length > 0 && !root.working && !root.done
                     onClicked: root.accept(tile.modelData.id)
                 }
             }

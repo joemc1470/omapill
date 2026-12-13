@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import errno
 import mimetypes
 import os
 import re
@@ -7,6 +9,7 @@ import shutil
 import struct
 import tempfile
 import time
+import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Callable
@@ -14,6 +17,7 @@ from typing import Any, Callable
 from .common import local_file, run
 
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+STDLIB_STRIP_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg"})
 PRINT_3D_EXTENSIONS = frozenset({".stl", ".3mf", ".obj"})
 VIDEO_CAPTURE_EXTENSIONS = frozenset({".mp4", ".mkv", ".webm"})
 
@@ -27,6 +31,12 @@ SLICER_CANDIDATES: tuple[tuple[str, str], ...] = (
 )
 
 MAX_DROP_FILES = 50
+MAX_ZIP_TOTAL_BYTES = 256 * 1024 * 1024  # 256 MiB aggregate cap
+MAX_IMAGE_BYTES = 50 * 1024 * 1024       # 50 MiB per-image cap
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_METADATA_CHUNKS = frozenset({b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME"})
+_JPEG_METADATA_MARKERS = frozenset(range(0xE1, 0xF0)) | {0xFE}
 
 
 def is_media_capture_file(name: str) -> bool:
@@ -90,6 +100,10 @@ def detect_slicer(which: Callable[[str], str | None] | None = None) -> tuple[str
     return None
 
 
+def _has_external_strip_tool(lookup: Callable[[str], str | None]) -> bool:
+    return bool(lookup("magick") or lookup("convert") or lookup("exiftool"))
+
+
 def classify_dropped_files(
     paths: list[str],
     *,
@@ -106,6 +120,9 @@ def classify_dropped_files(
 
     all_images = all(ext in IMAGE_EXTENSIONS for ext in extensions)
     any_image = any(ext in IMAGE_EXTENSIONS for ext in extensions)
+    any_strip_supported = any(ext in STDLIB_STRIP_EXTENSIONS for ext in extensions) or (
+        any_image and _has_external_strip_tool(lookup)
+    )
     any_3d = any(ext in PRINT_3D_EXTENSIONS for ext in extensions)
     all_3d = all(ext in PRINT_3D_EXTENSIONS for ext in extensions)
     multi = len(resolved) >= 2
@@ -162,7 +179,7 @@ def classify_dropped_files(
             "label": "Strip EXIF & Compress",
             "icon": "compress",
             "category": "image",
-            "available": True,  # Pure-Python metadata stripper fallback always available
+            "available": bool(any_strip_supported),
             "args": {},
         })
 
@@ -178,7 +195,7 @@ def classify_dropped_files(
             "args": {},
         })
 
-    # 4. 3D Print files (.stl, .3mf, .obj) -> Open in Slicer + Send to X13 + Upload to Printer
+    # 4. 3D Print files (.stl, .3mf, .obj) -> Open in Slicer + Send to X13
     if any_3d:
         slicer = detect_slicer(lookup)
         actions.append({
@@ -199,15 +216,6 @@ def classify_dropped_files(
             "available": True,
             "args": {"peer": "x13"},
         })
-        actions.append({
-            "id": "print3d.upload_printer",
-            "op": "drop.upload_printer",
-            "label": "Upload to Printer",
-            "icon": "print",
-            "category": "print3d",
-            "available": True,
-            "args": {},
-        })
 
     return {
         "paths": [str(p) for p in resolved],
@@ -217,6 +225,46 @@ def classify_dropped_files(
         "pinnedTargets": targets,
         "actions": actions,
     }
+
+
+def _publish_exclusive(staged_src: Path, dest_dir: Path, stem: str, ext: str, *, mode: int = 0o600) -> Path:
+    """Publish ``staged_src`` into ``dest_dir`` exclusively without overwriting files or following symlinks."""
+    if dest_dir.is_symlink():
+        raise ValueError("Refusing to write drop output into a symlink directory")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", stem).lstrip(".") or "omapill-output"
+    os.chmod(staged_src, mode)
+
+    candidates = [f"{safe_stem}{ext}"] + [f"{safe_stem}-{i}{ext}" for i in range(1, 100)]
+    candidates.append(f"{safe_stem}-{uuid.uuid4().hex[:8]}{ext}")
+
+    for name in candidates:
+        target = dest_dir / name
+        try:
+            # Hard-link fails with FileExistsError if target exists (including dangling symlinks).
+            os.link(staged_src, target)
+            return target
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK, errno.ENOTSUP):
+                raise
+            # Cross-filesystem fallback: open exclusively with O_CREAT | O_EXCL | O_NOFOLLOW.
+            try:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+            except FileExistsError:
+                continue
+            try:
+                with os.fdopen(fd, "wb") as dst_fh, staged_src.open("rb") as src_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, 1024 * 1024)
+                return target
+            except Exception:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
+    raise RuntimeError("Could not allocate a unique destination filename")
 
 
 async def send_taildrop_many(
@@ -255,72 +303,175 @@ async def ocr_image_to_clipboard(
         raise ValueError("OCR requires an image file (.png, .jpg, .jpeg, .webp)")
     if not lookup("tesseract"):
         raise RuntimeError("tesseract is not installed")
-    # Pass resolved absolute path (starts with '/') and '--' safety guard where supported.
     text = await runner("tesseract", str(resolved), "stdout", timeout=60)
     if lookup("wl-copy"):
         await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=text.encode("utf-8"), timeout=10)
     return {"status": "ok", "path": str(resolved), "text": text, "chars": len(text)}
 
 
-def strip_image_metadata_bytes(data: bytes, suffix: str) -> bytes:
-    """Pure-stdlib EXIF/metadata stripper fallback for PNG and JPEG images."""
-    ext = suffix.lower()
-    if ext == ".png" and data.startswith(b"\x89PNG\r\n\x1a\n"):
-        # Strip ancillary metadata chunks (eXIf, tEXt, zTXt, iTXt, tIME) while preserving image chunks.
-        strip_types = {b"eXIf", b"tEXt", b"zTXt", b"iTXt", b"tIME"}
-        out = bytearray(data[:8])
+def _verify_stripped_image_bytes(data: bytes, ext: str) -> None:
+    """Parse stripped PNG/JPEG output and confirm structure is valid with zero metadata chunks/segments."""
+    if ext == ".png":
+        if not data.startswith(_PNG_SIGNATURE):
+            raise ValueError("Stripped PNG verification failed: invalid signature")
         pos = 8
         n = len(data)
-        while pos + 12 <= n:
+        saw_ihdr = False
+        saw_iend = False
+        while pos < n:
+            if pos + 12 > n:
+                raise ValueError("Stripped PNG verification failed: truncated chunk")
             length = struct.unpack("!I", data[pos:pos + 4])[0]
             ctype = data[pos + 4:pos + 8]
             chunk_end = pos + 12 + length
             if chunk_end > n:
-                return data
-            if ctype not in strip_types:
-                out.extend(data[pos:chunk_end])
-            pos = chunk_end
-            if ctype == b"IEND":
+                raise ValueError("Stripped PNG verification failed: chunk exceeds length")
+            if ctype in _PNG_METADATA_CHUNKS:
+                raise ValueError(f"Stripped PNG verification failed: metadata chunk {ctype!r} remains")
+            if ctype == b"IHDR":
+                saw_ihdr = True
+            elif ctype == b"IEND":
+                saw_iend = True
+                pos = chunk_end
                 break
-        return bytes(out)
+            pos = chunk_end
+        if not saw_ihdr or not saw_iend:
+            raise ValueError("Stripped PNG verification failed: missing IHDR or IEND")
+        return
 
-    if ext in (".jpg", ".jpeg") and data.startswith(b"\xff\xd8"):
-        # Strip APP1..APP15 (EXIF/XMP/IPTC/ICC) and COM segments while keeping SOS payload intact.
-        out = bytearray(b"\xff\xd8")
+    if ext in (".jpg", ".jpeg"):
+        if not data.startswith(b"\xff\xd8"):
+            raise ValueError("Stripped JPEG verification failed: invalid SOI")
         pos = 2
         n = len(data)
+        saw_scan_or_end = False
         while pos + 2 <= n:
             if data[pos] != 0xFF:
-                return data
+                raise ValueError("Stripped JPEG verification failed: unexpected marker byte")
             while pos < n and data[pos] == 0xFF:
                 pos += 1
             if pos >= n:
                 break
             marker = data[pos]
             pos += 1
+            if marker == 0xDA:  # SOS
+                saw_scan_or_end = True
+                break
+            if marker == 0xD9:  # EOI
+                saw_scan_or_end = True
+                break
+            if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+                continue
+            if pos + 2 > n:
+                raise ValueError("Stripped JPEG verification failed: truncated segment header")
+            seg_len = struct.unpack("!H", data[pos:pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                raise ValueError("Stripped JPEG verification failed: invalid segment length")
+            if marker in _JPEG_METADATA_MARKERS:
+                raise ValueError(f"Stripped JPEG verification failed: metadata marker 0x{marker:02x} remains")
+            pos += seg_len
+        if not saw_scan_or_end:
+            raise ValueError("Stripped JPEG verification failed: truncated JPEG stream")
+        return
+
+    raise ValueError(f"Cannot verify stripped metadata for unsupported format: {ext}")
+
+
+def strip_image_metadata_bytes(data: bytes, suffix: str) -> bytes:
+    """Fail-closed pure-stdlib EXIF/metadata stripper for PNG and JPEG images.
+
+    Raises ``ValueError`` for unsupported formats (such as WebP without external tools)
+    or malformed/truncated PNG/JPEG inputs — never silently returns unstripped bytes.
+    """
+    ext = suffix.lower()
+    if ext not in STDLIB_STRIP_EXTENSIONS:
+        raise ValueError(
+            f"Cannot strip metadata from {ext} without exiftool or ImageMagick (magick/convert)"
+        )
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("Image data is empty")
+    raw = bytes(data)
+
+    if ext == ".png":
+        if not raw.startswith(_PNG_SIGNATURE):
+            raise ValueError("Malformed PNG file: missing PNG signature")
+        out = bytearray(raw[:8])
+        pos = 8
+        n = len(raw)
+        saw_ihdr = False
+        saw_iend = False
+        while pos < n:
+            if pos + 12 > n:
+                raise ValueError("Malformed PNG file: truncated chunk header")
+            length = struct.unpack("!I", raw[pos:pos + 4])[0]
+            ctype = raw[pos + 4:pos + 8]
+            chunk_end = pos + 12 + length
+            if chunk_end > n:
+                raise ValueError("Malformed PNG file: truncated chunk payload")
+            if ctype == b"IHDR":
+                saw_ihdr = True
+            if ctype not in _PNG_METADATA_CHUNKS:
+                out.extend(raw[pos:chunk_end])
+            pos = chunk_end
+            if ctype == b"IEND":
+                saw_iend = True
+                break
+        if not saw_ihdr or not saw_iend:
+            raise ValueError("Malformed PNG file: missing IHDR or IEND chunk")
+        cleaned = bytes(out)
+        _verify_stripped_image_bytes(cleaned, ".png")
+        return cleaned
+
+    if ext in (".jpg", ".jpeg"):
+        if not raw.startswith(b"\xff\xd8"):
+            raise ValueError("Malformed JPEG file: missing SOI marker")
+        out = bytearray(b"\xff\xd8")
+        pos = 2
+        n = len(raw)
+        saw_scan_or_end = False
+        while pos + 2 <= n:
+            if raw[pos] != 0xFF:
+                raise ValueError("Malformed JPEG file: expected marker prefix 0xFF")
+            while pos < n and raw[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                raise ValueError("Malformed JPEG file: truncated marker")
+            marker = raw[pos]
+            pos += 1
             if marker == 0xDA:  # SOS: rest of stream is entropy-coded image data through EOI
                 out.extend(b"\xff\xda")
-                out.extend(data[pos:])
-                return bytes(out)
+                out.extend(raw[pos:])
+                saw_scan_or_end = True
+                break
             if marker == 0xD9:  # EOI
                 out.extend(b"\xff\xd9")
-                return bytes(out)
+                saw_scan_or_end = True
+                break
             if 0xD0 <= marker <= 0xD7 or marker == 0x01:
                 out.extend(bytes([0xFF, marker]))
                 continue
             if pos + 2 > n:
-                return data
-            seg_len = struct.unpack("!H", data[pos:pos + 2])[0]
+                raise ValueError("Malformed JPEG file: truncated segment length")
+            seg_len = struct.unpack("!H", raw[pos:pos + 2])[0]
             if seg_len < 2 or pos + seg_len > n:
-                return data
-            # Keep APP0 (JFIF, 0xE0); drop APP1..APP15 (0xE1..0xEF) and COM (0xFE)
-            if not ((0xE1 <= marker <= 0xEF) or marker == 0xFE):
+                raise ValueError("Malformed JPEG file: invalid segment length")
+            if marker not in _JPEG_METADATA_MARKERS:
                 out.extend(bytes([0xFF, marker]))
-                out.extend(data[pos:pos + seg_len])
+                out.extend(raw[pos:pos + seg_len])
             pos += seg_len
-        return bytes(out)
+        if not saw_scan_or_end:
+            raise ValueError("Malformed JPEG file: missing SOS or EOI marker")
+        cleaned = bytes(out)
+        _verify_stripped_image_bytes(cleaned, ext)
+        return cleaned
 
-    return data
+    raise ValueError(f"Unsupported image format: {ext}")
+
+
+def _strip_stdlib_file(resolved: Path, staged_out: Path, ext: str) -> None:
+    raw = resolved.read_bytes()
+    cleaned = strip_image_metadata_bytes(raw, ext)
+    staged_out.write_bytes(cleaned)
 
 
 async def strip_exif_and_compress(
@@ -331,32 +482,54 @@ async def strip_exif_and_compress(
     runner=run,
     which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Strip EXIF/metadata and compress an image into a new clean sibling/output file."""
+    """Strip EXIF/metadata and compress an image into an exclusive, non-overwriting output file."""
     lookup = which or shutil.which
     resolved = validate_dropped_paths([path])[0]
     ext = resolved.suffix.lower()
     if ext not in IMAGE_EXTENSIONS:
         raise ValueError("Strip EXIF & Compress requires an image file (.png, .jpg, .jpeg, .webp)")
+    bytes_before = resolved.stat().st_size
+    if bytes_before > MAX_IMAGE_BYTES:
+        raise ValueError(f"Image exceeds maximum size ({MAX_IMAGE_BYTES // (1024 * 1024)} MiB)")
     q = max(30, min(98, int(quality)))
     dest_dir = Path(output_dir) if output_dir is not None else resolved.parent
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    out_path = dest_dir / f"{resolved.stem}-clean{ext}"
 
-    tool = "magick" if lookup("magick") else ("convert" if lookup("convert") else None)
-    if tool:
-        await runner(tool, str(resolved), "-strip", "-quality", str(q), str(out_path), timeout=60)
-        method = tool
-    else:
-        cleaned = strip_image_metadata_bytes(resolved.read_bytes(), ext)
-        out_path.write_bytes(cleaned)
-        method = "stdlib"
+    magick_tool = "magick" if lookup("magick") else ("convert" if lookup("convert") else None)
+    exiftool_bin = "exiftool" if (not magick_tool and lookup("exiftool")) else None
+
+    if not magick_tool and not exiftool_bin and ext not in STDLIB_STRIP_EXTENSIONS:
+        raise ValueError(
+            f"Cannot strip metadata from {ext} without exiftool or ImageMagick (magick/convert)"
+        )
+
+    with tempfile.TemporaryDirectory(prefix="omapill-strip-") as tmp:
+        os.chmod(tmp, 0o700)
+        staged_out = Path(tmp) / f"clean{ext}"
+        if magick_tool:
+            await runner(magick_tool, str(resolved), "-strip", "-quality", str(q), str(staged_out), timeout=60)
+            method = magick_tool
+        elif exiftool_bin:
+            await runner(exiftool_bin, "-all=", "-o", str(staged_out), "--", str(resolved), timeout=60)
+            method = exiftool_bin
+        else:
+            await asyncio.to_thread(_strip_stdlib_file, resolved, staged_out, ext)
+            method = "stdlib"
+
+        if not staged_out.is_file() or staged_out.stat().st_size == 0:
+            raise RuntimeError("Metadata stripping produced no output file")
+        if ext in STDLIB_STRIP_EXTENSIONS:
+            await asyncio.to_thread(_verify_stripped_image_bytes, staged_out.read_bytes(), ext)
+
+        out_path = await asyncio.to_thread(
+            _publish_exclusive, staged_out, dest_dir, f"{resolved.stem}-clean", ext
+        )
 
     return {
         "status": "ok",
         "source": str(resolved),
         "output": str(out_path),
         "method": method,
-        "bytesBefore": resolved.stat().st_size,
+        "bytesBefore": bytes_before,
         "bytesAfter": out_path.stat().st_size,
     }
 
@@ -366,35 +539,43 @@ def create_zip_bundle(
     *,
     output_dir: Path | None = None,
     archive_name: str | None = None,
+    max_total_bytes: int = MAX_ZIP_TOTAL_BYTES,
 ) -> Path:
-    """Bundle multiple validated local files into a compressed ZIP archive (pure stdlib)."""
+    """Bundle multiple validated local files into an exclusive compressed ZIP archive (pure stdlib)."""
     resolved = validate_dropped_paths(paths)
     if len(resolved) < 2:
         raise ValueError("Zip bundle requires at least 2 files")
 
+    total_bytes = sum(src.stat().st_size for src in resolved)
+    if total_bytes > max_total_bytes:
+        raise ValueError(
+            f"Selected files exceed maximum ZIP size ({max_total_bytes // (1024 * 1024)} MiB)"
+        )
+
     if output_dir is not None:
         target_dir = Path(output_dir)
-        target_dir.mkdir(parents=True, exist_ok=True)
     else:
         downloads = Path.home() / "Downloads"
         target_dir = downloads if downloads.is_dir() else Path(tempfile.gettempdir())
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
-    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", archive_name or f"omapill-bundle-{stamp}.zip")
-    if not safe_name.endswith(".zip"):
-        safe_name += ".zip"
-    zip_path = target_dir / safe_name
+    raw_name = archive_name or f"omapill-bundle-{stamp}.zip"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+    stem = safe_name[:-4] if safe_name.lower().endswith(".zip") else safe_name
 
-    used_names: dict[str, int] = {}
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for src in resolved:
-            arcname = src.name
-            count = used_names.get(arcname, 0)
-            used_names[arcname] = count + 1
-            if count > 0:
-                arcname = f"{src.stem}-{count}{src.suffix}"
-            zf.write(src, arcname=arcname)
-    return zip_path
+    with tempfile.TemporaryDirectory(prefix="omapill-zip-") as tmp:
+        os.chmod(tmp, 0o700)
+        staged_zip = Path(tmp) / "bundle.zip"
+        used_names: dict[str, int] = {}
+        with zipfile.ZipFile(staged_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for src in resolved:
+                arcname = src.name
+                count = used_names.get(arcname, 0)
+                used_names[arcname] = count + 1
+                if count > 0:
+                    arcname = f"{src.stem}-{count}{src.suffix}"
+                zf.write(src, arcname=arcname)
+        return _publish_exclusive(staged_zip, target_dir, stem, ".zip")
 
 
 async def zip_and_copy_paths(
@@ -405,9 +586,11 @@ async def zip_and_copy_paths(
     runner=run,
     which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
-    """Create a ZIP bundle of dropped files and copy its path to the Wayland clipboard."""
+    """Create a ZIP bundle off the event loop and copy its path to the Wayland clipboard."""
     lookup = which or shutil.which
-    zip_path = create_zip_bundle(paths, output_dir=output_dir, archive_name=archive_name)
+    zip_path = await asyncio.to_thread(
+        create_zip_bundle, paths, output_dir=output_dir, archive_name=archive_name
+    )
     copied = False
     if lookup("wl-copy"):
         await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=str(zip_path).encode("utf-8"), timeout=10)

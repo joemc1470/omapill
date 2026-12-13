@@ -9,10 +9,15 @@ def scan_media_captures(folder: Path) -> set[str]:
     """Return paths of auto-captured screenshots and screen recordings inside ``folder``."""
     if not folder or not folder.is_dir():
         return set()
+    root = folder.resolve(strict=False)
     found: set[str] = set()
     try:
         for entry in folder.iterdir():
             try:
+                if entry.is_symlink():
+                    resolved = entry.resolve(strict=True)
+                    if not resolved.is_relative_to(root):
+                        continue
                 if entry.is_file() and is_media_capture_file(entry.name):
                     found.add(str(entry))
             except OSError:

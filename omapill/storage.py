@@ -21,19 +21,26 @@ class SecretStore:
     """Use the desktop Secret Service with an in-memory cache; never fall back to plaintext secrets."""
 
     def __init__(self):
-        self._cache: dict[str, str] = {}
+        self._cache: dict[str, str | None] = {}
         self._lock = threading.Lock()
 
     def get(self, name):
         with self._lock:
             if name in self._cache:
                 return self._cache[name]
-        p = subprocess.run(
-            ["secret-tool", "lookup", "application", "omapill", "name", name],
-            capture_output=True,
-            timeout=10,
-        )
+        try:
+            p = subprocess.run(
+                ["secret-tool", "lookup", "application", "omapill", "name", name],
+                capture_output=True,
+                timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            with self._lock:
+                self._cache[name] = None
+            return None
         if p.returncode != 0:
+            with self._lock:
+                self._cache[name] = None
             return None
         value = p.stdout.decode().strip()
         with self._lock:
@@ -86,6 +93,7 @@ class Store:
         ''')
         self.history: list[dict] = []
         self._inline_payloads: dict[str, bytes] = {}
+        self._pin_payloads: dict[str, bytes] = {}
         self.clipboard_error = ""
         self._pins_loaded = False
         self._lru_ns = 0
@@ -207,42 +215,63 @@ class Store:
             return payload.decode("utf-8", errors="replace")[:CLIPBOARD_PREVIEW_MAX]
         return "Image · " + str(len(payload) // 1024) + " KB"
 
+    def read_pin_rows(self) -> list[tuple[str, bytes]]:
+        """Read encrypted pin rows from SQLite (must run on the owning thread)."""
+        return list(self.db.execute("SELECT id, encrypted FROM pins ORDER BY added DESC").fetchall())
+
+    def decrypt_pin_rows(self, rows: list[tuple[str, bytes]]) -> tuple[bytes, list[tuple[dict, bytes]]]:
+        """Unlock keyring key and decrypt pin rows without touching SQLite or writing disk blobs."""
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        key = self.key if self.key is not None else self.unlock_key(has_pins=bool(rows))
+        cipher = AESGCM(key)
+        decrypted: list[tuple[dict, bytes]] = []
+        for identity, blob in rows:
+            entry = json.loads(cipher.decrypt(blob[:12], blob[12:], identity.encode()))
+            raw = base64.b64decode(entry["data"])
+            mime = str(entry.get("mime", "text/plain"))
+            ts = float(entry.get("ts") or entry.get("added") or time.time())
+            meta = {
+                "id": identity,
+                "mime": mime,
+                "preview": self._preview_for(mime, raw),
+                "sizeBytes": len(raw),
+                "blobHash": "",
+                "pinned": True,
+                "ts": ts,
+                "added": ts,
+            }
+            decrypted.append((meta, raw))
+        return key, decrypted
+
+    def apply_loaded_pins(self, key: bytes, decrypted: list[tuple[dict, bytes]]) -> None:
+        """Merge decrypted pin records into in-memory history on the owning thread (zero disk blobs)."""
+        self.key = key
+        existing_ids = {e["id"] for e in self.history}
+        loaded = []
+        for meta, raw in decrypted:
+            identity = meta["id"]
+            self._pin_payloads[identity] = raw
+            if identity in existing_ids:
+                continue
+            loaded.append(meta)
+        if loaded:
+            pins = [e for e in self.history if e["pinned"]] + loaded
+            recent = [e for e in self.history if not e["pinned"]][:100]
+            self.history = pins + recent
+        self.clipboard_error = ""
+        self._pins_loaded = True
+
     def load_pins(self):
         if self._pins_loaded:
             return
-        rows = self.db.execute("SELECT id, encrypted FROM pins ORDER BY added DESC").fetchall()
+        rows = self.read_pin_rows()
         if not rows:
+            self.clipboard_error = ""
             self._pins_loaded = True
             return
         try:
-            cipher = self.cipher()
-            existing_ids = {e["id"] for e in self.history}
-            loaded = []
-            for identity, blob in rows:
-                entry = json.loads(cipher.decrypt(blob[:12], blob[12:], identity.encode()))
-                if identity in existing_ids:
-                    continue
-                raw = base64.b64decode(entry["data"])
-                mime = str(entry.get("mime", "text/plain"))
-                blob_hash = self._store_payload(identity, mime, raw)
-                ts = float(entry.get("ts") or entry.get("added") or time.time())
-                loaded.append({
-                    "id": identity,
-                    "mime": mime,
-                    "preview": self._preview_for(mime, raw),
-                    "sizeBytes": len(raw),
-                    "blobHash": blob_hash,
-                    "pinned": True,
-                    "ts": ts,
-                    "added": ts,
-                })
-            if loaded:
-                pins = [e for e in self.history if e["pinned"]] + loaded
-                recent = [e for e in self.history if not e["pinned"]][:100]
-                self.history = pins + recent
-                self._enforce_blob_cap()
-            self.clipboard_error = ""
-            self._pins_loaded = True
+            key, decrypted = self.decrypt_pin_rows(rows)
+            self.apply_loaded_pins(key, decrypted)
         except Exception as error:
             self.clipboard_error = "Pinned history locked: " + type(error).__name__
 
@@ -281,7 +310,14 @@ class Store:
             return False
         identity = hashlib.sha256(mime.encode() + b"\0" + payload).hexdigest()
         old = next((e for e in self.history if e["id"] == identity), None)
-        blob_hash = self._store_payload(identity, mime, payload)
+        is_pinned = bool(old and old["pinned"])
+        if is_pinned:
+            # Keep pinned payloads strictly encrypted in SQLite + RAM; never write plaintext blobs.
+            self._pin_payloads[identity] = bytes(payload)
+            self._inline_payloads.pop(identity, None)
+            blob_hash = ""
+        else:
+            blob_hash = self._store_payload(identity, mime, payload)
         now = time.time()
         entry = {
             "id": identity,
@@ -289,7 +325,7 @@ class Store:
             "preview": self._preview_for(mime, payload),
             "sizeBytes": len(payload),
             "blobHash": blob_hash,
-            "pinned": bool(old and old["pinned"]),
+            "pinned": is_pinned,
             "ts": now,
             "added": now,
         }
@@ -309,10 +345,30 @@ class Store:
     def clipboard(self):
         return [dict(e) for e in self.history]
 
+    def _decrypt_pin_payload(self, identity: str) -> bytes | None:
+        row = self.db.execute("SELECT encrypted FROM pins WHERE id=?", (identity,)).fetchone()
+        if not row:
+            return None
+        blob = row[0]
+        obj = json.loads(self.cipher().decrypt(blob[:12], blob[12:], identity.encode()))
+        raw = base64.b64decode(obj["data"])
+        self._pin_payloads[identity] = raw
+        return raw
+
     def clip_bytes(self, identity) -> tuple[dict, bytes]:
         entry = next((e for e in self.history if e["id"] == identity), None)
         if not entry:
             raise ValueError("Clipboard item expired")
+        if entry.get("pinned"):
+            raw = self._pin_payloads.get(identity)
+            if raw is not None:
+                return entry, raw
+            try:
+                raw = self._decrypt_pin_payload(identity)
+            except Exception:
+                raw = None
+            if raw is not None:
+                return entry, raw
         blob_hash = entry.get("blobHash") or ""
         if blob_hash:
             path = self.blob_dir / blob_hash
@@ -331,18 +387,43 @@ class Store:
         entry, raw = self.clip_bytes(identity)
         return {**entry, "data": base64.b64encode(raw).decode()}
 
+    def _unlink_blob_if_unused(self, blob_hash: str) -> None:
+        if not blob_hash:
+            return
+        still_used = {
+            e.get("blobHash")
+            for e in self.history
+            if not e.get("pinned") and e.get("blobHash")
+        }
+        if blob_hash not in still_used:
+            try:
+                (self.blob_dir / blob_hash).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def pin(self, identity, pinned):
         entry, raw = self.clip_bytes(identity)
         if pinned:
-            payload = {**entry, "pinned": True, "data": base64.b64encode(raw).decode()}
+            old_blob = entry.get("blobHash") or ""
+            payload = {**entry, "pinned": True, "blobHash": "", "data": base64.b64encode(raw).decode()}
             nonce = os.urandom(12)
             encrypted = nonce + self.cipher().encrypt(nonce, json.dumps(payload).encode(), identity.encode())
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO pins VALUES(?,?,?)", (identity, encrypted, entry["added"]))
+            entry["pinned"] = True
+            entry["blobHash"] = ""
+            self._pin_payloads[identity] = bytes(raw)
+            self._inline_payloads.pop(identity, None)
+            self._unlink_blob_if_unused(old_blob)
         else:
             with self.db:
                 self.db.execute("DELETE FROM pins WHERE id=?", (identity,))
-        entry["pinned"] = bool(pinned)
+            entry["pinned"] = False
+            self._pin_payloads.pop(identity, None)
+            blob_hash = self._store_payload(identity, entry["mime"], raw)
+            entry["blobHash"] = blob_hash
+            if blob_hash:
+                self._enforce_blob_cap(protected_hashes={blob_hash})
 
     def delete_clip(self, identity):
         removed = [e for e in self.history if e["id"] == identity]
@@ -350,6 +431,7 @@ class Store:
             self.db.execute("DELETE FROM pins WHERE id=?", (identity,))
         self.history = [e for e in self.history if e["id"] != identity]
         self._inline_payloads.pop(identity, None)
+        self._pin_payloads.pop(identity, None)
         still_used = {e.get("blobHash") for e in self.history if e.get("blobHash")}
         for item in removed:
             blob_hash = item.get("blobHash")

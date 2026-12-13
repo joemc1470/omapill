@@ -51,6 +51,32 @@ Item {
     signal actionResult(string action, var result)
     signal actionFailed(string action, string error)
     property var pending: ({})
+    property var pendingDeadlines: ({})
+    property bool hasPending: false
+    readonly property int rpcTimeoutMs: 20000
+
+    function _syncPendingFlag() {
+        root.hasPending = Object.keys(root.pending || {}).length > 0;
+    }
+
+    function expireStalePending(nowMs) {
+        const now = nowMs !== undefined ? nowMs : Date.now();
+        const ids = Object.keys(root.pending || {});
+        for (let i = 0; i < ids.length; i++) {
+            const id = ids[i];
+            const deadline = root.pendingDeadlines[id] || 0;
+            if (deadline > 0 && now >= deadline) {
+                const action = root.pending[id];
+                delete root.pending[id];
+                delete root.pendingDeadlines[id];
+                if (action) {
+                    root.error = "OmaPill request timed out (" + action + ")";
+                    root.actionFailed(action, "Request timed out");
+                }
+            }
+        }
+        root._syncPendingFlag();
+    }
 
     function applySnapshot(data) {
         if (!data || typeof data !== "object") return;
@@ -74,6 +100,8 @@ Item {
         const ids = Object.keys(root.pending || {});
         const prev = root.pending || {};
         root.pending = ({});
+        root.pendingDeadlines = ({});
+        root.hasPending = false;
         for (let i = 0; i < ids.length; i++) {
             const action = prev[ids[i]];
             if (action) root.actionFailed(action, reason);
@@ -93,6 +121,9 @@ Item {
         }
         const id = String(++sequence);
         pending[id] = action;
+        const timeoutMs = (action === "files.pick" || action === "drop.action" || action === "calendar.connect" || action === "calendar.grantWrite") ? 360000 : root.rpcTimeoutMs;
+        pendingDeadlines[id] = Date.now() + timeoutMs;
+        root.hasPending = true;
         bridge.write(JSON.stringify({id: id, op: action, data: data || {}}) + "\n");
     }
     function setting(key, value) { command("settings.set", {key: key, value: value}); }
@@ -121,10 +152,14 @@ Item {
                         const failed = root.pending[message.id] || "";
                         root.error = message.error || "Unknown error";
                         delete root.pending[message.id];
+                        delete root.pendingDeadlines[message.id];
+                        root._syncPendingFlag();
                         if (failed) root.actionFailed(failed, message.error || "");
                     } else if (message.type === "result") {
                         const action = root.pending[message.id] || "";
                         delete root.pending[message.id];
+                        delete root.pendingDeadlines[message.id];
+                        root._syncPendingFlag();
                         root.error = "";
                         root.actionFinished(action);
                         if (action === "clipboard.preview" && message.result) root.previewReady(message.result.id, message.result.url);
@@ -147,6 +182,8 @@ Item {
         }
     }
     Timer { id: retry; interval: 1000; repeat: false; onTriggered: bridge.running = true }
+    // Runs ONLY while at least one RPC is pending (zero idle wakeups when idle).
+    Timer { id: pendingTimeoutTimer; interval: 2000; repeat: true; running: root.hasPending; onTriggered: root.expireStalePending() }
 
     // A Hyprland config reload drops runtime binds: ask the bridge to re-bind quick add.
     Connections {

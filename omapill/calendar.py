@@ -2,8 +2,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import http.server
+import ipaddress
 import json
 import secrets
+import ssl
 import threading
 import time
 import urllib.error
@@ -22,7 +24,36 @@ SCOPES = " ".join(READ_SCOPES)
 API = "https://www.googleapis.com/calendar/v3"
 MAX_EVENTS = 2000
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise ValueError("Calendar redirects are not allowed")
+
+
+def _validate_calendar_url(url: str, *, has_token: bool) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host or parsed.username is not None or parsed.password is not None:
+        raise ValueError("Invalid calendar request URL")
+    if scheme == "http":
+        is_loopback = host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if not is_loopback:
+            raise ValueError("Non-loopback calendar requests require HTTPS")
+    return url
+
+
 def request(url, data=None, token=None, json_body=None, method=None):
+    _validate_calendar_url(url, has_token=bool(token))
     headers = {"Authorization": "Bearer " + token} if token else {}
     if json_body is not None:
         body = json.dumps(json_body).encode()
@@ -30,7 +61,11 @@ def request(url, data=None, token=None, json_body=None, method=None):
     else:
         body = urllib.parse.urlencode(data).encode() if data is not None else None
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=20) as response:
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        _NoRedirects(),
+    )
+    with opener.open(req, timeout=20) as response:
         return json.load(response)
 
 def can_write(record):

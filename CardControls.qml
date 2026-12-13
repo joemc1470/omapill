@@ -1,8 +1,9 @@
 import QtQuick
 import QtQuick.Controls as C
+import Quickshell.Services.Pipewire
 import qs.Commons as Commons
 
-// Focused hardware controls: live-throttled (~50ms) volume & brightness sliders,
+// Focused hardware controls: live PipeWire volume (zero subprocess forks) & throttled brightness sliders,
 // battery & AirPods glance, and quick screenshot. All settings live in SettingsPopover.qml.
 Card {
     id: card
@@ -14,18 +15,45 @@ Card {
     readonly property var snapshot: shelf ? shelf.snapshot : ({})
     readonly property var sys: snapshot.system || ({})
 
+    PwObjectTracker { objects: Pipewire.defaultAudioSink ? [Pipewire.defaultAudioSink] : [] }
+    readonly property var sinkAudio: Pipewire.defaultAudioSink?.audio ?? null
+    readonly property bool volumeAvailable: !!sinkAudio || !!card.sys.volume
+    readonly property bool volumeMuted: sinkAudio ? !!sinkAudio.muted : !!(card.sys.volume?.muted)
+    readonly property int volumePercent: sinkAudio
+        ? Math.round((sinkAudio.volume || 0) * 100)
+        : Math.round(card.sys.volume?.percent || 0)
+
     property int pendingVolume: -1
     property int pendingBrightness: -1
 
     function percent(v) { return v === null || v === undefined ? "—" : Math.round(v) + "%"; }
+    function toggleMute() {
+        if (sinkAudio) {
+            sinkAudio.muted = !sinkAudio.muted;
+        } else if (card.shelf) {
+            card.shelf.act("audio.mute");
+        }
+    }
     function queueVolume(v) {
-        pendingVolume = Math.max(0, Math.min(100, Math.round(v)));
+        const clamped = Math.max(0, Math.min(100, Math.round(v)));
+        if (sinkAudio) {
+            sinkAudio.muted = false;
+            sinkAudio.volume = clamped / 100.0;
+            return;
+        }
+        pendingVolume = clamped;
         if (!volThrottle.running) volThrottle.start();
     }
     function commitVolume(v) {
         volThrottle.stop();
         pendingVolume = -1;
-        card.shelf.act("audio.set", {value: Math.max(0, Math.min(100, Math.round(v)))});
+        const clamped = Math.max(0, Math.min(100, Math.round(v)));
+        if (sinkAudio) {
+            sinkAudio.muted = false;
+            sinkAudio.volume = clamped / 100.0;
+            return;
+        }
+        if (card.shelf) card.shelf.act("audio.set", {value: clamped});
     }
     function queueBrightness(v) {
         pendingBrightness = Math.max(1, Math.min(100, Math.round(v)));
@@ -77,13 +105,13 @@ Card {
         Row {
             width: parent.width; spacing: 4
             IconButton {
-                icon: card.sys.volume?.muted ? "volume_off" : "volume_up"; size: 22; iconSize: 14
-                enabled: !!card.sys.volume; Accessible.name: card.sys.volume?.muted ? "Unmute" : "Mute"
-                onClicked: card.shelf.act("audio.mute")
+                icon: card.volumeMuted ? "volume_off" : "volume_up"; size: 22; iconSize: 14
+                enabled: card.volumeAvailable; Accessible.name: card.volumeMuted ? "Unmute" : "Mute"
+                onClicked: card.toggleMute()
             }
             IslandSlider {
                 width: parent.width - 26; from: 0; to: 100
-                value: card.sys.volume?.percent || 0; enabled: !!card.sys.volume
+                value: card.volumePercent; enabled: card.volumeAvailable
                 onMoved: card.queueVolume(value)
                 onPressedChanged: if (!pressed) card.commitVolume(value)
             }
@@ -117,20 +145,20 @@ Card {
         Row {
             width: parent.width; spacing: 4
             IconButton {
-                icon: card.sys.volume?.muted ? "volume_off" : "volume_up"; size: 26; iconSize: 16
-                enabled: !!card.sys.volume; Accessible.name: card.sys.volume?.muted ? "Unmute" : "Mute"
-                onClicked: card.shelf.act("audio.mute")
+                icon: card.volumeMuted ? "volume_off" : "volume_up"; size: 26; iconSize: 16
+                enabled: card.volumeAvailable; Accessible.name: card.volumeMuted ? "Unmute" : "Mute"
+                onClicked: card.toggleMute()
             }
             IslandSlider {
                 id: medVol
                 width: parent.width - 26 - 40 - 8; from: 0; to: 100
-                value: card.sys.volume?.percent || 0; enabled: !!card.sys.volume
+                value: card.volumePercent; enabled: card.volumeAvailable
                 onMoved: card.queueVolume(value)
                 onPressedChanged: if (!pressed) card.commitVolume(value)
             }
             IslandText {
                 width: 40; height: 26
-                text: medVol.pressed ? Math.round(medVol.value) + "%" : card.percent(card.sys.volume?.percent)
+                text: medVol.pressed ? Math.round(medVol.value) + "%" : (card.volumeAvailable ? card.percent(card.volumePercent) : "—")
                 font.pixelSize: 10; horizontalAlignment: Text.AlignRight; font.features: ({"tnum": 1})
             }
         }

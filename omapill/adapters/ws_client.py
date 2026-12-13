@@ -21,6 +21,10 @@ OP_PING = 0x9
 OP_PONG = 0xA
 
 DEFAULT_MAX_FRAME_SIZE = 4 * 1024 * 1024  # 4 MiB
+MAX_HEADER_LINES = 100
+MAX_HEADER_BYTES = 16 * 1024
+MAX_FRAGMENTS = 256
+PONG_SENTINEL = object()
 
 
 class WebSocketError(RuntimeError):
@@ -117,10 +121,17 @@ def decode_frame(
     if len(data) < 2:
         raise ValueError("Incomplete WebSocket frame header")
     b0, b1 = data[0], data[1]
+    if b0 & 0x70:
+        raise WebSocketError("Non-zero RSV bits in WebSocket frame")
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
     length = b1 & 0x7F
+    if opcode >= 0x8:
+        if not fin:
+            raise WebSocketError("Fragmented WebSocket control frame")
+        if length > 125:
+            raise WebSocketError("WebSocket control frame payload exceeds 125 bytes")
     offset = 2
 
     if length == 126:
@@ -161,10 +172,17 @@ async def read_frame(
     """Read and decode one RFC 6455 frame from an asyncio StreamReader."""
     head = await reader.readexactly(2)
     b0, b1 = head[0], head[1]
+    if b0 & 0x70:
+        raise WebSocketError("Non-zero RSV bits in WebSocket frame")
     fin = bool(b0 & 0x80)
     opcode = b0 & 0x0F
     masked = bool(b1 & 0x80)
     length = b1 & 0x7F
+    if opcode >= 0x8:
+        if not fin:
+            raise WebSocketError("Fragmented WebSocket control frame")
+        if length > 125:
+            raise WebSocketError("WebSocket control frame payload exceeds 125 bytes")
 
     if length == 126:
         length = struct.unpack("!H", await reader.readexactly(2))[0]
@@ -191,6 +209,7 @@ class AsyncWebSocketClient:
         headers: dict[str, str] | None = None,
         timeout: float = 10.0,
         max_frame_size: int = DEFAULT_MAX_FRAME_SIZE,
+        max_fragments: int = MAX_FRAGMENTS,
         ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.scheme, self.host, self.port, self.target = validate_ws_url(url)
@@ -198,11 +217,19 @@ class AsyncWebSocketClient:
         self.headers = dict(headers or {})
         self.timeout = float(timeout)
         self.max_frame_size = int(max_frame_size)
+        self.max_fragments = max(1, int(max_fragments))
         self.ssl_context = ssl_context
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._closed: bool = True
         self._close_code: int | None = None
+
+    @staticmethod
+    def _remaining(deadline: float) -> float:
+        rem = deadline - asyncio.get_running_loop().time()
+        if rem <= 0.0:
+            raise asyncio.TimeoutError("WebSocket deadline exceeded")
+        return rem
 
     @property
     def closed(self) -> bool:
@@ -243,6 +270,7 @@ class AsyncWebSocketClient:
 
     async def _handshake(self) -> None:
         assert self._reader is not None and self._writer is not None
+        deadline = asyncio.get_running_loop().time() + self.timeout
         sec_key = base64.b64encode(os.urandom(16)).decode("ascii")
         default_port = 443 if self.scheme == "wss" else 80
         host_header = f"{self.host}:{self.port}" if self.port != default_port else self.host
@@ -263,25 +291,45 @@ class AsyncWebSocketClient:
             lines.append(f"{key}: {value}")
         lines.extend(["", ""])
         self._writer.write("\r\n".join(lines).encode("ascii"))
-        await asyncio.wait_for(self._writer.drain(), timeout=self.timeout)
+        await asyncio.wait_for(self._writer.drain(), timeout=self._remaining(deadline))
 
-        status_line = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
+        status_line = await asyncio.wait_for(self._reader.readline(), timeout=self._remaining(deadline))
         if not status_line:
             raise WebSocketError("Connection closed during WebSocket handshake")
+        if len(status_line) > MAX_HEADER_BYTES:
+            raise WebSocketError("WebSocket handshake status line too large")
         status_text = status_line.decode("latin1", errors="replace").strip()
         parts = status_text.split(" ", 2)
         if len(parts) < 2 or parts[1] != "101":
             raise WebSocketError(f"WebSocket upgrade rejected ({parts[1] if len(parts) > 1 else status_text})")
 
         resp_headers: dict[str, str] = {}
-        for _ in range(128):
-            raw_line = await asyncio.wait_for(self._reader.readline(), timeout=self.timeout)
+        total_bytes = len(status_line)
+        terminated = False
+        for _ in range(MAX_HEADER_LINES):
+            raw_line = await asyncio.wait_for(self._reader.readline(), timeout=self._remaining(deadline))
+            total_bytes += len(raw_line)
+            if total_bytes > MAX_HEADER_BYTES:
+                raise WebSocketError("WebSocket handshake headers exceed size limit")
             if raw_line in (b"\r\n", b"\n", b""):
+                terminated = raw_line in (b"\r\n", b"\n")
                 break
             decoded = raw_line.decode("latin1", errors="replace").strip()
             if ":" in decoded:
                 k, v = decoded.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
+                key_l = k.strip().lower()
+                if key_l in resp_headers:
+                    resp_headers[key_l] = resp_headers[key_l] + ", " + v.strip()
+                else:
+                    resp_headers[key_l] = v.strip()
+        if not terminated:
+            raise WebSocketError("WebSocket handshake headers exceeded maximum line count or closed early")
+
+        if resp_headers.get("upgrade", "").strip().lower() != "websocket":
+            raise WebSocketError("Missing or invalid Upgrade: websocket header")
+        conn_tokens = {tok.strip().lower() for tok in resp_headers.get("connection", "").split(",") if tok.strip()}
+        if "upgrade" not in conn_tokens:
+            raise WebSocketError("Missing or invalid Connection: Upgrade header")
 
         expected_accept = compute_accept_key(sec_key)
         if resp_headers.get("sec-websocket-accept") != expected_accept:
@@ -308,11 +356,12 @@ class AsyncWebSocketClient:
     async def send_pong(self, payload: bytes = b"") -> None:
         await self._send_raw(OP_PONG, payload[:125])
 
-    async def recv(self, timeout: float | None = None) -> str | bytes | None:
+    async def recv(self, timeout: float | None = None, *, return_on_pong: bool = False) -> Any:
         """Receive the next complete text/binary message, handling ping/pong/close."""
         if self.closed or self._reader is None:
             return None
 
+        deadline = (asyncio.get_running_loop().time() + float(timeout)) if timeout is not None else None
         fragments: list[bytes] = []
         message_opcode: int | None = None
         total_len = 0
@@ -320,7 +369,10 @@ class AsyncWebSocketClient:
         while True:
             coro = read_frame(self._reader, max_size=self.max_frame_size)
             try:
-                frame = await (asyncio.wait_for(coro, timeout) if timeout is not None else coro)
+                if deadline is not None:
+                    frame = await asyncio.wait_for(coro, timeout=self._remaining(deadline))
+                else:
+                    frame = await coro
             except (asyncio.IncompleteReadError, ConnectionError):
                 await self._force_close()
                 return None
@@ -329,6 +381,8 @@ class AsyncWebSocketClient:
                 await self.send_pong(frame.payload[:125])
                 continue
             if frame.opcode == OP_PONG:
+                if return_on_pong and message_opcode is None:
+                    return PONG_SENTINEL
                 continue
             if frame.opcode == OP_CLOSE:
                 if len(frame.payload) >= 2:
@@ -350,6 +404,8 @@ class AsyncWebSocketClient:
             elif frame.opcode == OP_CONTINUATION:
                 if message_opcode is None:
                     raise WebSocketError("Unexpected continuation frame")
+                if len(fragments) >= self.max_fragments:
+                    raise WebSocketError(f"Fragmented WebSocket message exceeds maximum fragment count ({self.max_fragments})")
                 total_len += len(frame.payload)
                 if total_len > self.max_frame_size:
                     raise WebSocketError("Fragmented WebSocket message exceeds maximum size")
@@ -363,10 +419,10 @@ class AsyncWebSocketClient:
                     return payload.decode("utf-8", errors="replace")
                 return payload
 
-    async def recv_json(self, timeout: float | None = None) -> Any:
-        message = await self.recv(timeout=timeout)
-        if message is None:
-            return None
+    async def recv_json(self, timeout: float | None = None, *, return_on_pong: bool = False) -> Any:
+        message = await self.recv(timeout=timeout, return_on_pong=return_on_pong)
+        if message is None or message is PONG_SENTINEL:
+            return message
         if isinstance(message, bytes):
             message = message.decode("utf-8", errors="replace")
         return json.loads(message)

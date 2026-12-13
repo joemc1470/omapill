@@ -82,7 +82,11 @@ class ApprovalChannelTests(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(0)
                 status = await socket_message(bridge, "status")
-                record = status["result"]["approvals"][0]
+                self.assertEqual(status["result"]["pendingApprovalsCount"], 1)
+                sock_record = status["result"]["approvals"][0]
+                self.assertNotIn("fingerprint", sock_record)
+                self.assertNotIn("details", sock_record)
+                record = bridge.approvals.records()[0]
                 data = {"id": record["id"], "fingerprint": record["fingerprint"], "decision": "allow"}
                 reply = await socket_message(bridge, "approval.resolve", data)
                 self.assertFalse(reply["ok"])

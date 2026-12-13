@@ -3,6 +3,7 @@ import asyncio
 import base64
 import fcntl
 import hashlib
+import html
 import json
 import os
 import re
@@ -13,14 +14,14 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from .activities import ActivityManager, ModeManager, VALID_MODES
+from .activities import ActivityManager, EXTERNAL_ALLOWED_CLICK_OPS, ModeManager, VALID_MODES
 from .adapters import DictationAdapter, HomelabAdapter, ObsAdapter
 from .adapters.homelab import _format_eta, validate_entity_id, validate_http_url
 from .adapters.ws_client import validate_ws_url
 from .approvals import Approvals
 from .downloads import Downloads, scan_media_captures
 from .calendar import Calendar, upcoming_meetings
-from .common import (MAX_MESSAGE, directory, runtime_dir, private_dir, socket_path, config,
+from .common import (MAX_MESSAGE, CommandError, directory, runtime_dir, private_dir, socket_path, config,
                      atomic_json, run, safe_url, local_file)
 from .inotify import InotifyWatcher
 from .storage import Store, SecretStore
@@ -66,12 +67,37 @@ SOCKET_ALLOWED_OPS = frozenset({
 _HYPR_WINDOW_EVENTS = frozenset({"openwindow", "closewindow", "activewindow", "movewindow"})
 _SAFE_FILTER_RE = re.compile(r"^[A-Za-z0-9.*_ -]{1,80}$")
 _PULSE_TO_ALERT = {"idle": "none", "purple": "active", "amber": "quota", "red": "urgent"}
-_SECRET_SETTING_KEYS = frozenset({"obsPassword", "haToken"})
+_SECRET_KEY_RE = re.compile(r"(password|passwd|token|secret|api[_-]?key|auth|cookie|credential)", re.IGNORECASE)
+PUBLIC_SETTING_KEYS = frozenset({
+    "transparent", "hover", "welcome", "calendarIds", "screenshotDirectory",
+    "shelfCards", "shelfLayout", "focusMinutes", "breakMinutes", "focusSound",
+    "teleprompterText", "teleprompterWpm",
+    "quickAddShortcut", "alertLeadMinutes", "calendarNotifications", "lastCalendarId", "temperatureUnit",
+    "autoModes", "pinnedPeers",
+    "obs", "obsEnabled", "obsUrl", "obsUseKeyring", "obsAutoMode", "obsMicInput",
+    "homelab", "homelabEnabled", "haUrl", "haUseKeyring", "haAllowInsecureLan",
+    "haPollInterval", "haPrinters", "haLights", "haHealthEntities",
+    "dictation", "dictationEnabled", "dictationAudioMeter", "dictationStateFile",
+    "blipMessages", "plexamp",
+})
 _ADAPTER_ALIAS_PAIRS = (
     ("obs", "obsEnabled"),
     ("homelab", "homelabEnabled"),
     ("dictation", "dictationEnabled"),
 )
+
+
+def _strip_secret_keys(value):
+    """Recursively remove any dict keys matching secret patterns from public snapshots."""
+    if isinstance(value, dict):
+        return {
+            k: _strip_secret_keys(v)
+            for k, v in value.items()
+            if not (isinstance(k, str) and _SECRET_KEY_RE.search(k))
+        }
+    if isinstance(value, list):
+        return [_strip_secret_keys(item) for item in value]
+    return value
 
 
 def _int_in(low, high):
@@ -164,11 +190,13 @@ SHELF_SETTINGS = {
     "pinnedPeers": _valid_pinned_peers,
     "obsUrl": _valid_ws_url_opt,
     "obsPassword": lambda v: isinstance(v, str) and len(v) <= 256,
+    "obsUseKeyring": lambda v: isinstance(v, bool),
     "obsAutoMode": lambda v: isinstance(v, bool),
     "obsMicInput": lambda v: isinstance(v, str) and len(v) <= 128,
     "haUrl": _valid_http_url_opt,
     "haToken": lambda v: isinstance(v, str) and len(v) <= 512,
     "haUseKeyring": lambda v: isinstance(v, bool),
+    "haAllowInsecureLan": lambda v: isinstance(v, bool),
     "haPollInterval": lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and 5 <= float(v) <= 300,
     "haPrinters": lambda v: isinstance(v, list) and len(v) <= 5 and all(isinstance(p, dict) for p in v),
     "haLights": lambda v: isinstance(v, list) and len(v) <= 20 and all(isinstance(e, str) and len(e) <= 160 for e in v),
@@ -267,6 +295,9 @@ class Bridge:
         self.state.update(calendarBar=None, calendarView=None, calendarCanWrite=False, shortcutStatus="")
         # v2 Live-Activity bus, Modes, and strictly opt-in adapters (zero idle cost when disabled).
         self._homelab_config_error = ""
+        self._settings_gen: int = 0
+        self._settings_mtime_ns: int = self._read_settings_mtime_ns()
+        self._suppress_auto_dnd_sync: bool = False
         self._normalize_v2_settings(self.state["settings"])
         self.activities = ActivityManager()
         self.modes = ModeManager(
@@ -288,8 +319,25 @@ class Bridge:
         )
         self._configure_adapters()
 
+    def _read_settings_mtime_ns(self) -> int:
+        try:
+            return (directory("config") / "settings.json").stat().st_mtime_ns
+        except OSError:
+            return 0
+
     def _normalize_v2_settings(self, settings: dict) -> None:
         settings.setdefault("welcome", False)
+        settings.setdefault("haAllowInsecureLan", False)
+        settings.setdefault("obsUseKeyring", False)
+        # Normalize legacy credential aliases so plaintext aliases never survive in settings.
+        if "password" in settings:
+            legacy_pw = settings.pop("password")
+            if legacy_pw and not settings.get("obsPassword"):
+                settings["obsPassword"] = str(legacy_pw)
+        if "token" in settings:
+            legacy_tok = settings.pop("token")
+            if legacy_tok and not settings.get("haToken"):
+                settings["haToken"] = str(legacy_tok)
         for short_key, long_key in _ADAPTER_ALIAS_PAIRS:
             is_on = (settings.get(short_key) is True) or (settings.get(long_key) is True)
             settings[short_key] = is_on
@@ -301,12 +349,18 @@ class Bridge:
         if self._published_initial:
             self.publish()
 
+    async def _sync_dnd_and_publish(self) -> None:
+        await self.modes.sync_dnd()
+        if self._published_initial:
+            self.publish()
+
     def _on_mode_change(self) -> None:
-        try:
-            asyncio.get_running_loop()
-            self.spawn(self.modes.sync_dnd())
-        except RuntimeError:
-            pass
+        if not self._suppress_auto_dnd_sync:
+            try:
+                asyncio.get_running_loop()
+                self.spawn(self._sync_dnd_and_publish())
+            except RuntimeError:
+                pass
         if self._published_initial:
             self.publish()
 
@@ -331,7 +385,11 @@ class Bridge:
             self.dictation.configure({"dictation": False})
 
     def _public_settings(self) -> dict:
-        return {k: v for k, v in self.state["settings"].items() if k not in _SECRET_SETTING_KEYS}
+        return {
+            k: _strip_secret_keys(v)
+            for k, v in self.state["settings"].items()
+            if k in PUBLIC_SETTING_KEYS and not _SECRET_KEY_RE.search(k)
+        }
 
     def _activities_snapshot(self, now: float) -> dict:
         raw_items = self.activities.snapshot(now=now)
@@ -476,20 +534,32 @@ class Bridge:
         }
 
     def redacted_status(self):
-        """Redacted status summary returned over the untrusted Unix socket (no clipboard previews, messages, or tokens)."""
+        """Redacted status summary returned over the untrusted Unix socket (no clipboard previews, messages, approval inputs, or tokens)."""
         now = time.time()
         fleet = self._fleet_snapshot(now)
+        raw_approvals = self.approvals.records()
+        minimal_approvals = [
+            {
+                "id": a.get("id", ""),
+                "provider": a.get("provider", ""),
+                "tool": str(a.get("tool") or a.get("title") or "")[:64],
+                "createdAt": a.get("createdAt", 0.0),
+            }
+            for a in raw_approvals
+        ]
         return {
             "connected": bool(self.state.get("connected")),
             "started": self.state.get("started"),
             "now": now,
-            "approvals": self.approvals.records(),
+            "pendingApprovalsCount": len(minimal_approvals),
+            "approvals": minimal_approvals,
             "downloadsCount": len(self.state.get("downloads", [])),
             "filesCount": len(self.store.files()),
             "clipboardCount": len(self.store.clipboard()),
             "calendarStatus": self.state.get("calendarStatus", ""),
             "mode": self.modes.current,
             "dnd": self.modes.dnd_active,
+            "dndApplied": self.modes.dnd_applied,
             "activitiesCount": len(self.activities.snapshot(now=now)),
             "fleetUnread": fleet["unreadMail"],
             "fleetAlertLevel": fleet["alertLevel"],
@@ -526,7 +596,26 @@ class Bridge:
         if not hasattr(self.store, "load_pins"):
             return
         async with self.key_lock:
-            await asyncio.to_thread(self.store.load_pins)
+            if getattr(self.store, "_pins_loaded", False):
+                return
+            try:
+                if (
+                    hasattr(self.store, "read_pin_rows")
+                    and hasattr(self.store, "decrypt_pin_rows")
+                    and hasattr(self.store, "apply_loaded_pins")
+                ):
+                    # Keep ALL SQLite queries/mutations strictly on the owning event-loop thread.
+                    rows = self.store.read_pin_rows()
+                    if not rows:
+                        self.store.clipboard_error = ""
+                        self.store._pins_loaded = True
+                    else:
+                        key, decrypted = await asyncio.to_thread(self.store.decrypt_pin_rows, rows)
+                        self.store.apply_loaded_pins(key, decrypted)
+                else:
+                    self.store.load_pins()
+            except Exception as error:
+                self.store.clipboard_error = "Pinned history locked: " + type(error).__name__
         self.publish()
 
     def _read_clip_bytes(self, identity: str) -> tuple[dict, bytes]:
@@ -582,7 +671,13 @@ class Bridge:
         else:
             raise RuntimeError("Install zenity or kdialog to pick files")
 
-        out = await run(*cmd, timeout=300, check=False)
+        try:
+            out = await run(*cmd, timeout=300, check=True)
+        except CommandError as err:
+            # zenity/kdialog exit 1 (or 5 on zenity timeout) with no stdout/stderr on normal cancel.
+            if err.returncode in (1, 5) and not err.stdout and not err.stderr:
+                return {"cancelled": True, "files": [], "path": "", "file": "", "target": target}
+            raise RuntimeError(err.stderr[:200] or f"{cmd[0]} failed (exit {err.returncode})") from None
         lines = [line.strip() for line in out.splitlines() if line.strip()]
         if not lines:
             return {"cancelled": True, "files": [], "path": "", "file": "", "target": target}
@@ -598,7 +693,9 @@ class Bridge:
             "target": target,
         }
         if data.get("readText"):
-            result["text"] = paths[0].read_bytes()[:200_000].decode("utf-8", errors="replace")[:50000]
+            with paths[0].open("rb") as fh:
+                raw_chunk = fh.read(200_000)
+            result["text"] = raw_chunk.decode("utf-8", errors="replace")[:50000]
         return result
 
     async def _handle_obs_action(self, data: dict) -> dict:
@@ -670,15 +767,27 @@ class Bridge:
 
     async def _handle_activity_click(self, data: dict) -> dict:
         aid = str(data.get("id") or "").strip()
-        items = self.activities.snapshot()
-        found = next((item for item in items if item["id"] == aid), None) if aid else None
-        click_op = (found.get("click_op") if found else None) or data.get("clickOp") or data.get("click_op")
-        click_args = (found.get("click_args") if found else None)
-        if click_args is None:
-            raw_args = data.get("clickArgs", data.get("click_args"))
-            click_args = raw_args if isinstance(raw_args, dict) else {}
+        if not aid:
+            return {"status": "ok", "ignored": True}
+        # Always resolve click_op & click_args server-side by activity ID; never trust client-supplied clickOp/clickArgs.
+        found = self.activities.get_activity(aid)
+        if found is None:
+            return {"status": "ok", "ignored": True}
+        is_trusted = bool(found.get("trusted"))
+        click_op = found.get("click_op")
+        click_args = found.get("click_args") if isinstance(found.get("click_args"), dict) else {}
         if not click_op or not isinstance(click_op, str):
             return {"status": "ok", "ignored": True}
+        if not is_trusted:
+            if click_op not in EXTERNAL_ALLOWED_CLICK_OPS:
+                raise ValueError("Untrusted activity cannot invoke privileged action: " + str(click_op))
+            if click_op == "shelf.open":
+                return {"status": "ok", "action": "shelf.open", "card": str(click_args.get("card") or "")[:40]}
+            if click_op == "window.focus":
+                return await self.dispatch("window.focus", {"address": click_args.get("address") or click_args.get("windowAddr") or ""})
+            raise ValueError("Unsupported external activity click action: " + str(click_op))
+        if click_op == "shelf.open":
+            return {"status": "ok", "action": "shelf.open", "card": str(click_args.get("card") or "")[:40]}
         if click_op == "obs.toggle_record":
             return await self.obs.toggle_record()
         if click_op == "obs.toggle_stream":
@@ -701,7 +810,7 @@ class Bridge:
             return await self.dispatch("mode.set", click_args)
         raise ValueError("Unsupported activity click action: " + str(click_op))
 
-    async def dispatch(self, op, data):
+    async def dispatch(self, op, data, *, trusted: bool = True):
         if not isinstance(data, dict):
             raise ValueError("Invalid action data")
         if op == "status":
@@ -733,7 +842,7 @@ class Bridge:
                 raise ValueError("Taildrop destination no longer available")
             self.state["notice"] = "Sending " + path.name
             self.publish()
-            await run("tailscale", "file", "cp", str(path), data["target"] + ":", timeout=600)
+            await run("tailscale", "file", "cp", "--", str(path), data["target"] + ":", timeout=600)
             self.state["notice"] = "Sent " + path.name
         elif op == "taildrop.targets":
             self.state["targets"] = await taildrop_targets()
@@ -744,7 +853,7 @@ class Bridge:
                 raise ValueError("Taildrop destination no longer available")
             self.state["notice"] = "Sending " + path.name
             self.publish()
-            await run("tailscale", "file", "cp", str(path), data["target"] + ":", timeout=600)
+            await run("tailscale", "file", "cp", "--", str(path), data["target"] + ":", timeout=600)
             self.state["notice"] = "Sent " + path.name
         elif op == "taildrop.receive":
             target = Path.home() / "Downloads/Taildrop"
@@ -883,14 +992,14 @@ class Bridge:
         elif op == "activity.refresh":
             self.state["activity"] = await activity()
         elif op == "activity.set":
-            rec = self.activities.set_activity(data)
+            rec = self.activities.set_activity(data, trusted=trusted)
             self.publish()
             return rec
         elif op == "activity.clear":
             if data.get("source") and not data.get("id"):
-                cleared = self.activities.clear_source(str(data["source"]))
+                cleared = self.activities.clear_source(str(data["source"]), trusted=trusted)
             else:
-                cleared = self.activities.clear_activity(str(data.get("id") or ""))
+                cleared = self.activities.clear_activity(str(data.get("id") or ""), trusted=trusted)
             self.publish()
             return {"status": "ok", "cleared": cleared}
         elif op == "activity.click":
@@ -910,11 +1019,15 @@ class Bridge:
             self.publish()
             return rec
         elif op == "mode.set":
-            self.modes.set_mode(
-                data.get("mode"),
-                auto=bool(data.get("auto", False)),
-                source=data.get("source"),
-            )
+            self._suppress_auto_dnd_sync = True
+            try:
+                self.modes.set_mode(
+                    data.get("mode"),
+                    auto=bool(data.get("auto", False)),
+                    source=data.get("source"),
+                )
+            finally:
+                self._suppress_auto_dnd_sync = False
             await self.modes.sync_dnd()
             self.publish()
             return self._mode_snapshot()
@@ -956,7 +1069,9 @@ class Bridge:
                     self.state["settings"][long_key] = value
                 elif key == long_key:
                     self.state["settings"][short_key] = value
+            self._settings_gen += 1
             atomic_json(directory("config") / "settings.json", self.state["settings"])
+            self._settings_mtime_ns = self._read_settings_mtime_ns()
             if key == "calendarIds":
                 self.spawn(self.refresh_calendar())
             if key == "quickAddShortcut":
@@ -970,8 +1085,8 @@ class Bridge:
             if key == "plexamp":
                 self.plexamp_wakeup.set()
             if key in (
-                "autoModes", "obs", "obsEnabled", "obsUrl", "obsPassword", "obsAutoMode", "obsMicInput",
-                "homelab", "homelabEnabled", "haUrl", "haToken", "haUseKeyring", "haPollInterval",
+                "autoModes", "obs", "obsEnabled", "obsUrl", "obsPassword", "obsUseKeyring", "obsAutoMode", "obsMicInput",
+                "homelab", "homelabEnabled", "haUrl", "haToken", "haUseKeyring", "haAllowInsecureLan", "haPollInterval",
                 "haPrinters", "haLights", "haHealthEntities",
                 "dictation", "dictationEnabled", "dictationAudioMeter", "dictationStateFile",
             ):
@@ -1039,6 +1154,23 @@ class Bridge:
         self.publish()
         return {"status": "ok"}
 
+    def _nearest_upcoming_meeting_sec(self, now: float) -> float | None:
+        nearest: float | None = None
+        for ev in self.events:
+            if ev.get("allDay"):
+                continue
+            start = ev.get("start")
+            end = ev.get("end")
+            if start is None:
+                continue
+            if end is not None and start <= now < end:
+                return 0.0
+            if start >= now:
+                delta = start - now
+                if nearest is None or delta < nearest:
+                    nearest = delta
+        return nearest
+
     async def refresh_calendar(self, force_meta=False):
         async with self.calendar_lock:
             try:
@@ -1051,17 +1183,19 @@ class Bridge:
                     except Exception:
                         if not self.calendar_meta:
                             raise
-                start, end = calmodel.fetch_window(self.shown_month(), time.time())
+                now = time.time()
+                start, end = calmodel.fetch_window(self.shown_month(), now)
                 events = await asyncio.to_thread(
                     api.events, self.state["settings"].get("calendarIds", ["primary"]),
                     start, end, self.calendar_meta,
                 )
                 self.events, self.fetched = events, (start, end)
                 self.events_version += 1
-                self.state["meetings"] = upcoming_meetings(events, time.time())
+                self.state["meetings"] = upcoming_meetings(events, now)
                 self.state["calendarCanWrite"] = await asyncio.to_thread(api.can_write)
                 self.state["calendarStatus"] = "Updated"
-                self.state["calendarUpdated"] = time.time()
+                self.state["calendarUpdated"] = now
+                self.modes.on_meeting_proximity(self._nearest_upcoming_meeting_sec(now))
             except Exception as error:
                 if hasattr(error, "close"):
                     try:
@@ -1107,9 +1241,11 @@ class Bridge:
         if not icon.exists():
             icon.write_text(calmodel.notification_icon(color, day))
         link = event.get("join") or event.get("link") or ""
+        safe_title = html.escape(str(event["title"]), quote=False)
+        safe_body = html.escape(calmodel.notification_body(event, now), quote=False)
         choice = await run(
             "notify-send", "--app-name=OmaPill", "--icon=" + str(icon), "--action=default=Open",
-            "--", event["title"], calmodel.notification_body(event, now),
+            "--", safe_title, safe_body,
             timeout=6 * 3600, check=False,
         )
         if choice.strip() == "default" and link:
@@ -1119,6 +1255,8 @@ class Bridge:
         while True:
             try:
                 now = time.time()
+                if self.events:
+                    self.modes.on_meeting_proximity(self._nearest_upcoming_meeting_sec(now))
                 for item in self.check_reminders(now):
                     self.spawn(self.notify(item, now))
             except Exception as error:
@@ -1164,6 +1302,7 @@ class Bridge:
                 if not self.enabled("blipMessages"):
                     await self.blip_wakeup.wait()
                 continue
+            self.blip_wakeup.clear()
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *islandfeeds.MONITOR_CMD, stdin=asyncio.subprocess.DEVNULL,
@@ -1182,7 +1321,7 @@ class Bridge:
                         toast = self.popups.feed(json.loads(line))
                     except ValueError:
                         continue
-                    if not toast:
+                    if not toast or not self.enabled("blipMessages"):
                         continue
                     self.state["messages"] = [toast] + [m for m in self.state["messages"] if m["id"] != toast["id"]][:4]
                     self.publish()
@@ -1191,12 +1330,12 @@ class Bridge:
                 if proc in self.children:
                     self.children.remove(proc)
                 self.blip_proc = None
-            self.blip_wakeup.clear()
-            if self.enabled("blipMessages"):
-                try:
-                    await asyncio.wait_for(self.blip_wakeup.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
+            if not self.enabled("blipMessages"):
+                continue
+            try:
+                await asyncio.wait_for(self.blip_wakeup.wait(), timeout=5)
+            except asyncio.TimeoutError:
+                pass
 
     def plex(self, server=None):
         if not self.plex_token:
@@ -1214,6 +1353,9 @@ class Bridge:
 
     async def plexamp_refresh(self, force=False):
         """Poll Plexamp's local timeline; fetch server extras when the track changes (or every 10 min)."""
+        gen = self._settings_gen
+        if not self.enabled("plexamp"):
+            return False
         info = self.state["plexamp"]
         try:
             tl = await asyncio.to_thread(plexamp.timeline)
@@ -1223,9 +1365,13 @@ class Bridge:
                     error.close()
                 except Exception:
                     pass
+            if not self.enabled("plexamp") or self._settings_gen != gen:
+                return False
             if info.get("available"):
                 self.state["plexamp"] = {"available": False}
                 self.publish()
+            return False
+        if not self.enabled("plexamp") or self._settings_gen != gen:
             return False
         if not tl:
             return True
@@ -1258,6 +1404,8 @@ class Bridge:
                 if code == 401:
                     self.plex_token = ""   # re-read after a sign-in change
                 next_info["error"] = "Plex server unavailable" if not isinstance(error, ValueError) else str(error)
+        if not self.enabled("plexamp") or self._settings_gen != gen:
+            return False
         public = {k: v for k, v in next_info.items()}
         if public != info:
             self.state["plexamp"] = public
@@ -1275,11 +1423,13 @@ class Bridge:
                 if not self.enabled("plexamp"):
                     await self.plexamp_wakeup.wait()
                 continue
+            self.plexamp_wakeup.clear()
             try:
                 up = await self.plexamp_refresh()
             except Exception:
                 up = False
-            self.plexamp_wakeup.clear()
+            if not self.enabled("plexamp"):
+                continue
             try:
                 await asyncio.wait_for(self.plexamp_wakeup.wait(), timeout=3 if up else 15)
             except asyncio.TimeoutError:
@@ -1319,22 +1469,25 @@ class Bridge:
         if self._watched_screenshot_dir and self._watched_screenshot_dir != folder:
             self.watcher.unwatch(self._watched_screenshot_dir)
         self._watched_screenshot_dir = folder
-        self.watcher.watch_target(folder, lambda *_: self.mark_dirty("screenshots"))
+        self.watcher.watch_target(folder, lambda *_: self.mark_dirty("screenshots"), is_dir=True)
 
     def _setup_watchers(self) -> None:
         try:
             loop = asyncio.get_running_loop()
-            self.watcher = InotifyWatcher(loop)
+            self.watcher = InotifyWatcher(
+                loop,
+                on_overflow=lambda: self.mark_dirty("settings", "system", "usage", "pods", "screenshots", "downloads"),
+            )
         except Exception:
             self.watcher = None
             return
         if not self.watcher.available:
             return
         self._watch_screenshots()
-        self.watcher.watch_target(self.download_tracker.folder, lambda *_: self.mark_dirty("downloads"))
-        self.watcher.watch_target(usage_dir(), lambda *_: self.mark_dirty("usage"))
-        self.watcher.watch_target(pods_path(), lambda *_: self.mark_dirty("pods"))
-        self.watcher.watch_target(directory("config") / "settings.json", lambda *_: self.mark_dirty("settings"))
+        self.watcher.watch_target(self.download_tracker.folder, lambda *_: self.mark_dirty("downloads"), is_dir=True)
+        self.watcher.watch_target(usage_dir(), lambda *_: self.mark_dirty("usage"), is_dir=True)
+        self.watcher.watch_target(pods_path(), lambda *_: self.mark_dirty("pods"), is_dir=False)
+        self.watcher.watch_target(directory("config") / "settings.json", lambda *_: self.mark_dirty("settings"), is_dir=False)
         for backlight in Path("/sys/class/backlight").glob("*/brightness"):
             self.watcher.watch(backlight, lambda *_: self.mark_dirty("system"))
 
@@ -1411,12 +1564,13 @@ class Bridge:
             await asyncio.sleep(backoff)
             backoff = min(30.0, backoff * 2.0)
 
-    async def _wait_for_poll_tick(self) -> None:
-        if self.state_dirty.is_set():
+    async def _wait_for_poll_tick(self, timeout: float | None = None) -> None:
+        wait_timeout = self.poll_interval if timeout is None else max(0.0, float(timeout))
+        if self.state_dirty.is_set() or wait_timeout <= 0.0:
             self.state_dirty.clear()
             return
         dirty_task = asyncio.create_task(self.state_dirty.wait())
-        sleep_task = asyncio.create_task(asyncio.sleep(self.poll_interval))
+        sleep_task = asyncio.create_task(asyncio.sleep(wait_timeout))
         try:
             done, pending = await asyncio.wait({dirty_task, sleep_task}, return_when=asyncio.FIRST_COMPLETED)
             for task in pending:
@@ -1433,19 +1587,31 @@ class Bridge:
             self.state_dirty.clear()
 
     async def poll(self):
+        loop = asyncio.get_running_loop()
         initial = True
+        next_full_refresh = loop.time() + self.poll_interval
         while True:
             try:
+                now_mono = loop.time()
                 slices = set(self.dirty_slices)
                 self.dirty_slices.clear()
-                full_tick = initial or not slices
+                deadline_due = now_mono >= next_full_refresh
+                full_tick = initial or deadline_due or not slices
+                if full_tick:
+                    next_full_refresh = now_mono + self.poll_interval
 
                 if full_tick or "settings" in slices:
-                    disk_cfg = config()
-                    if disk_cfg and not initial and "settings" in slices:
-                        self.state["settings"] = disk_cfg
-                        self._normalize_v2_settings(self.state["settings"])
-                        self._configure_adapters()
+                    mtime_ns = self._read_settings_mtime_ns()
+                    if not initial and ("settings" in slices or (mtime_ns and mtime_ns != self._settings_mtime_ns)):
+                        disk_cfg = config()
+                        if disk_cfg:
+                            self._settings_mtime_ns = mtime_ns
+                            self._settings_gen += 1
+                            self.state["settings"] = disk_cfg
+                            self._normalize_v2_settings(self.state["settings"])
+                            self._configure_adapters()
+                            self.blip_wakeup.set()
+                            self.plexamp_wakeup.set()
 
                 if full_tick or "system" in slices:
                     old = self.state["system"]
@@ -1486,7 +1652,8 @@ class Bridge:
                 self.publish()
             except Exception as error:
                 self.emit({"type": "error", "error": "Desktop refresh: " + str(error)[:200]})
-            await self._wait_for_poll_tick()
+            remaining = max(0.0, next_full_refresh - loop.time())
+            await self._wait_for_poll_tick(timeout=remaining)
 
     async def calendar_loop(self):
         while True:
@@ -1516,7 +1683,7 @@ class Bridge:
                     return
                 result = waiting.result()
             else:
-                result = await self.dispatch(op, data)
+                result = await self.dispatch(op, data, trusted=False)
             writer.write((json.dumps({"ok": True, "result": result}) + "\n").encode())
         except Exception as error:
             writer.write((json.dumps({"ok": False, "error": str(error)[:500]}) + "\n").encode())

@@ -331,11 +331,9 @@ Item {
                 enabled: root.rightKind === "activity" && !!(root.topActivity && root.topActivity.clickOp)
                 cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
                 onClicked: {
-                    if (root.service && root.topActivity) {
+                    if (root.service && root.topActivity && root.topActivity.id) {
                         root.service.command("activity.click", {
-                            id: root.topActivity.id || "",
-                            clickOp: root.topActivity.clickOp || "",
-                            clickArgs: root.topActivity.clickArgs || ({})
+                            id: root.topActivity.id
                         });
                     }
                 }

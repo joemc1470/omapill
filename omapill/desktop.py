@@ -26,16 +26,21 @@ _WRAPPER_SUBCOMMANDS = frozenset({"run", "exec", "x"})
 
 
 def validate_screenshot_dir(value) -> str:
-    """Validate that screenshotDirectory is a safe path resolving inside $HOME."""
+    """Validate that screenshotDirectory is an absolute existing directory resolving inside $HOME."""
     if not isinstance(value, str) or "\x00" in value:
         raise ValueError("Invalid screenshot directory")
     cleaned = value.strip()
     if not cleaned or len(cleaned) > 1024:
         raise ValueError("Invalid screenshot directory")
+    expanded = Path(cleaned).expanduser()
+    if not expanded.is_absolute():
+        raise ValueError("Screenshot directory must be an absolute path")
     home = Path(os.environ.get("HOME", str(Path.home()))).resolve(strict=False)
-    candidate = Path(cleaned).expanduser().resolve(strict=False)
+    candidate = expanded.resolve(strict=False)
     if not candidate.is_relative_to(home):
         raise ValueError("Screenshot directory must be inside your home folder")
+    if not candidate.is_dir():
+        raise ValueError("Screenshot directory must be an existing directory")
     return str(candidate)
 
 

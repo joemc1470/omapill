@@ -4,15 +4,36 @@ import asyncio
 import base64
 import copy
 import hashlib
+import shutil
+import subprocess
+import time
 import uuid
 from typing import Any, Callable
 
 from ..activities import ActivityManager, ModeManager
-from .ws_client import AsyncWebSocketClient, validate_ws_url
+from .ws_client import AsyncWebSocketClient, PONG_SENTINEL, validate_ws_url
 
 DEFAULT_OBS_URL = "ws://127.0.0.1:4455"
 # EventSubscriptions bitmask: General(1) | Scenes(4) | Inputs(8) | Outputs(64)
 DEFAULT_EVENT_SUBSCRIPTIONS = 1 | 4 | 8 | 64
+STABLE_CONNECTION_SECONDS = 10.0
+
+
+def lookup_obs_password_from_keyring(service: str = "omapill", key: str = "obs_password") -> str:
+    """Optional secret-tool lookup for OBS WebSocket password (never logged)."""
+    if not shutil.which("secret-tool"):
+        return ""
+    try:
+        proc = subprocess.run(
+            ["secret-tool", "lookup", "service", service, "key", key],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
 
 
 def compute_obs_auth(password: str, salt: str, challenge: str) -> str:
@@ -80,6 +101,9 @@ class ObsAdapter:
         self._password: str = ""
         self._auto_mode: bool = True
         self._mic_input: str = ""
+        self._heartbeat_interval: float = 30.0
+        self._pong_timeout: float = 10.0
+        self._config_gen: int = 0
 
         self._enabled_event = asyncio.Event()
         self._ws: AsyncWebSocketClient | None = None
@@ -109,10 +133,13 @@ class ObsAdapter:
         validate_ws_url(raw_url)
 
         password = str(settings.get("obsPassword", settings.get("password", "")) or "")
+        if not password and enabled and settings.get("obsUseKeyring", False):
+            password = lookup_obs_password_from_keyring()
         auto_mode = bool(settings.get("obsAutoMode", settings.get("autoMode", True)))
         mic_input = str(settings.get("obsMicInput", settings.get("micInput", "")) or "").strip()
 
         url_or_auth_changed = (raw_url != self._url) or (password != self._password)
+        self._config_gen += 1
         self._url = raw_url
         self._password = password
         self._auto_mode = auto_mode
@@ -184,7 +211,7 @@ class ObsAdapter:
                     "priority": 90,
                     "click_op": "obs.toggle_record" if (recording and not streaming) else "obs.toggle_stream",
                     "click_args": {},
-                })
+                }, trusted=True)
                 if mic_muted:
                     self.activities.set_activity({
                         "id": "obs.mic_muted",
@@ -197,11 +224,11 @@ class ObsAdapter:
                         "priority": 95,
                         "click_op": "obs.toggle_mic_mute",
                         "click_args": {"input": self._mic_input} if self._mic_input else {},
-                    })
+                    }, trusted=True)
                 else:
-                    self.activities.clear_activity("obs.mic_muted")
+                    self.activities.clear_activity("obs.mic_muted", trusted=True)
             else:
-                self.activities.clear_source("obs")
+                self.activities.clear_source("obs", trusted=True)
 
         if self.modes is not None and self._auto_mode:
             self.modes.on_obs_state(live)
@@ -360,9 +387,10 @@ class ObsAdapter:
     # ------------------------------------------------------------------
     # Event-Driven Connection Loop (0 idle cost when disabled)
     # ------------------------------------------------------------------
-    async def _connect_and_listen(self) -> None:
+    async def _connect_and_listen(self) -> float:
         ws = self._ws_factory(self._url, timeout=10.0)
         self._ws = ws
+        connected_at: float | None = None
         try:
             await ws.connect()
             hello = await ws.recv_json(timeout=10.0)
@@ -374,6 +402,7 @@ class ObsAdapter:
             if not isinstance(identified, dict) or identified.get("op") != 2:
                 raise RuntimeError("OBS authentication or identification failed")
 
+            connected_at = time.monotonic()
             self.state["connected"] = True
             self.state["error"] = ""
             self._notify()
@@ -396,10 +425,24 @@ class ObsAdapter:
                 await ws.send_json(payload)
 
             while self._enabled and not ws.closed:
-                msg = await ws.recv_json(timeout=30.0)
+                try:
+                    msg = await ws.recv_json(timeout=self._heartbeat_interval)
+                except asyncio.TimeoutError:
+                    # Quiet connection: probe liveness with a WebSocket Ping instead of disconnecting.
+                    if not self._enabled or ws.closed:
+                        break
+                    await ws.send_ping(b"omapill")
+                    reply = await ws.recv_json(timeout=self._pong_timeout, return_on_pong=True)
+                    if reply is PONG_SENTINEL:
+                        continue
+                    if reply is None:
+                        break
+                    self.handle_message(reply)
+                    continue
                 if msg is None:
                     break
                 self.handle_message(msg)
+            return (time.monotonic() - connected_at) if connected_at is not None else 0.0
         finally:
             await ws.close()
             self._ws = None
@@ -414,18 +457,25 @@ class ObsAdapter:
                 backoff = 1.0
                 await self._enabled_event.wait()
                 continue
+            gen = self._config_gen
             try:
-                await self._connect_and_listen()
-                backoff = 1.0
+                uptime = await self._connect_and_listen()
+                if uptime >= STABLE_CONNECTION_SECONDS:
+                    backoff = 1.0
+                elif self._enabled and self._config_gen == gen:
+                    # Premature clean EOF: apply capped exponential backoff instead of tight-loop reconnecting.
+                    await asyncio.sleep(backoff)
+                    backoff = min(30.0, backoff * 2.0)
             except asyncio.CancelledError:
                 if self._ws is not None:
                     await self._ws.close()
                 raise
             except Exception as exc:
                 # Never include OBS password in error messages.
-                self.state["connected"] = False
-                self.state["error"] = type(exc).__name__
-                self._notify()
+                if self._enabled and self._config_gen == gen:
+                    self.state["connected"] = False
+                    self.state["error"] = type(exc).__name__
+                    self._notify()
                 if not self._enabled:
                     continue
                 await asyncio.sleep(backoff)

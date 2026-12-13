@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import ctypes.util
+import dataclasses
 import errno
 import os
 import struct
@@ -40,6 +41,17 @@ IN_CLOEXEC = getattr(os, "O_CLOEXEC", 0x00080000)
 _EVENT_HEADER = struct.Struct("=iIII")
 
 
+@dataclasses.dataclass
+class _TargetSpec:
+    target: Path
+    callback: Callable[[Path, int, str], None]
+    mask: int
+    is_dir: bool
+    watched_path: Path | None = None
+    filter_name: str | None = None
+    wd: int | None = None
+
+
 def _load_libc():
     for candidate in ("libc.so.6", ctypes.util.find_library("c")):
         if not candidate:
@@ -59,16 +71,36 @@ def _load_libc():
     return None
 
 
-class InotifyWatcher:
-    """Asyncio-integrated Linux inotify watcher with graceful fallback when unavailable."""
+def _nearest_existing_dir(path: Path) -> Path | None:
+    cur = path
+    while True:
+        if cur.is_dir():
+            return cur
+        if cur == cur.parent:
+            return None
+        cur = cur.parent
 
-    def __init__(self, loop: asyncio.AbstractEventLoop | None = None):
+
+class InotifyWatcher:
+    """Asyncio-integrated Linux inotify watcher with parent-directory file watching,
+    ancestor watch promotion, IN_IGNORED re-arming, and IN_Q_OVERFLOW recovery."""
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop | None = None,
+        *,
+        on_overflow: Callable[[], None] | None = None,
+    ):
         self._libc = _load_libc()
         self._fd = -1
         self._loop = loop
+        self._on_overflow = on_overflow
         self._reader_attached = False
-        self._wd_to_callbacks: dict[int, list[tuple[Path, Callable[[Path, int, str], None]]]] = {}
+        # Direct watches registered via watch() (e.g. sysfs files or dirs)
+        self._wd_to_callbacks: dict[int, list[tuple[Path, Callable[[Path, int, str], None], str | None]]] = {}
         self._path_to_wd: dict[Path, int] = {}
+        # Managed logical targets registered via watch_target()
+        self._targets: dict[Path, _TargetSpec] = {}
         if self._libc is not None:
             fd = int(self._libc.inotify_init1(IN_NONBLOCK | IN_CLOEXEC))
             if fd >= 0:
@@ -104,25 +136,69 @@ class InotifyWatcher:
             self.close()
             return False
 
+    def _add_raw_watch(
+        self,
+        key_path: Path,
+        watch_path: Path,
+        callback: Callable[[Path, int, str], None],
+        mask: int,
+        filter_name: str | None = None,
+    ) -> int:
+        if not self.available or not watch_path.exists():
+            return -1
+        raw = os.fsencode(str(watch_path))
+        wd = int(self._libc.inotify_add_watch(self._fd, raw, mask))
+        if wd < 0:
+            return -1
+        old_wd = self._path_to_wd.get(key_path)
+        if old_wd is not None and old_wd != wd:
+            self._drop_path_from_wd(old_wd, key_path)
+        self._path_to_wd[key_path] = wd
+        entries = self._wd_to_callbacks.setdefault(wd, [])
+        entries[:] = [(p, cb, fn) for p, cb, fn in entries if p != key_path]
+        entries.append((key_path, callback, filter_name))
+        return wd
+
     def watch(self, path: Path | str, callback: Callable[[Path, int, str], None], mask: int = DEFAULT_MASK) -> bool:
-        """Watch an existing directory or file. Returns True on success, False otherwise."""
+        """Watch an existing directory or file directly. Returns True on success."""
         if not self.available:
             return False
         target = Path(path)
         if not target.exists():
             return False
-        raw = os.fsencode(str(target))
-        wd = int(self._libc.inotify_add_watch(self._fd, raw, mask))
+        wd = self._add_raw_watch(target, target, callback, mask, filter_name=None)
+        return wd >= 0
+
+    def _arm_target(self, spec: _TargetSpec) -> bool:
+        """Attach or promote a managed target watch.
+
+        - File targets watch their parent directory (filtering events by filename) so atomic
+          ``os.replace()`` never loses the watch on ``IN_IGNORED``.
+        - Directory targets watch the directory directly once it exists.
+        - Missing directories fall back to the nearest existing ancestor and auto-promote
+          when child directories appear.
+        """
+        if not self.available:
+            return False
+        desired_dir = spec.target if spec.is_dir else spec.target.parent
+        if desired_dir.is_dir():
+            watch_dir = desired_dir
+            filter_name = None if spec.is_dir else spec.target.name
+        else:
+            watch_dir = _nearest_existing_dir(desired_dir)
+            if watch_dir is None:
+                return False
+            filter_name = None  # ancestor watch needs create/move events to promote
+
+        if spec.wd is not None and spec.watched_path == watch_dir and spec.filter_name == filter_name:
+            return True
+
+        wd = self._add_raw_watch(spec.target, watch_dir, spec.callback, spec.mask, filter_name=filter_name)
         if wd < 0:
             return False
-        old_wd = self._path_to_wd.get(target)
-        if old_wd is not None and old_wd != wd:
-            self._drop_path_from_wd(old_wd, target)
-        self._path_to_wd[target] = wd
-        entries = self._wd_to_callbacks.setdefault(wd, [])
-        # Replace any existing callback for the exact same path to keep idempotent.
-        entries[:] = [(p, cb) for p, cb in entries if p != target]
-        entries.append((target, callback))
+        spec.watched_path = watch_dir
+        spec.filter_name = filter_name
+        spec.wd = wd
         return True
 
     def watch_target(
@@ -130,23 +206,32 @@ class InotifyWatcher:
         path: Path | str,
         callback: Callable[[Path, int, str], None],
         mask: int = DEFAULT_MASK,
+        *,
+        is_dir: bool | None = None,
     ) -> bool:
-        """Watch path if it exists, otherwise watch its nearest existing parent directory."""
+        """Watch a target directory or file resiliently across atomic replace and creation."""
+        if not self.available:
+            return False
         target = Path(path)
-        if target.exists():
-            return self.watch(target, callback, mask=mask)
-        parent = target.parent
-        while parent != parent.parent and not parent.exists():
-            parent = parent.parent
-        if parent.exists():
-            return self.watch(parent, callback, mask=mask)
-        return False
+        if is_dir is None:
+            if target.is_dir():
+                target_is_dir = True
+            elif target.is_file():
+                target_is_dir = False
+            else:
+                target_is_dir = not bool(target.suffix)
+        else:
+            target_is_dir = bool(is_dir)
+
+        spec = _TargetSpec(target=target, callback=callback, mask=mask, is_dir=target_is_dir)
+        self._targets[target] = spec
+        return self._arm_target(spec)
 
     def _drop_path_from_wd(self, wd: int, target: Path) -> None:
         entries = self._wd_to_callbacks.get(wd)
         if not entries:
             return
-        entries[:] = [(p, cb) for p, cb in entries if p != target]
+        entries[:] = [(p, cb, fn) for p, cb, fn in entries if p != target]
         if not entries:
             self._wd_to_callbacks.pop(wd, None)
             if self.available:
@@ -154,9 +239,85 @@ class InotifyWatcher:
 
     def unwatch(self, path: Path | str) -> None:
         target = Path(path)
+        self._targets.pop(target, None)
         wd = self._path_to_wd.pop(target, None)
         if wd is not None:
             self._drop_path_from_wd(wd, target)
+
+    def _promote_ancestors(self) -> list[_TargetSpec]:
+        promoted: list[_TargetSpec] = []
+        for spec in list(self._targets.values()):
+            desired_dir = spec.target if spec.is_dir else spec.target.parent
+            if spec.watched_path != desired_dir and desired_dir.is_dir():
+                if self._arm_target(spec):
+                    promoted.append(spec)
+        return promoted
+
+    def _handle_overflow(self) -> None:
+        if self._on_overflow is not None:
+            try:
+                self._on_overflow()
+            except Exception:
+                pass
+        seen: set[int] = set()
+        for entries in list(self._wd_to_callbacks.values()):
+            for target_path, callback, _filter_name in list(entries):
+                key = id(callback)
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    callback(target_path, IN_Q_OVERFLOW, "")
+                except Exception:
+                    pass
+
+    def _dispatch_events(self, buf: bytes) -> None:
+        offset = 0
+        total = len(buf)
+        while offset + _EVENT_HEADER.size <= total:
+            wd, mask, _cookie, length = _EVENT_HEADER.unpack_from(buf, offset)
+            offset += _EVENT_HEADER.size
+            if offset + length > total:
+                break
+            raw_name = buf[offset : offset + length].rstrip(b"\x00")
+            offset += length
+            name = os.fsdecode(raw_name) if raw_name else ""
+
+            if mask & IN_Q_OVERFLOW:
+                self._handle_overflow()
+                continue
+
+            if mask & IN_IGNORED:
+                entries = self._wd_to_callbacks.pop(wd, [])
+                rearm_specs: list[_TargetSpec] = []
+                for p, _cb, _fn in entries:
+                    if self._path_to_wd.get(p) == wd:
+                        self._path_to_wd.pop(p, None)
+                    spec = self._targets.get(p)
+                    if spec is not None and spec.wd == wd:
+                        spec.wd = None
+                        spec.watched_path = None
+                        rearm_specs.append(spec)
+                for spec in rearm_specs:
+                    self._arm_target(spec)
+                continue
+
+            promoted = self._promote_ancestors() if (mask & (IN_CREATE | IN_MOVED_TO)) else []
+            fired_specs: set[Path] = set()
+            for target_path, callback, filter_name in list(self._wd_to_callbacks.get(wd, ())):
+                if filter_name is not None and name and name != filter_name:
+                    continue
+                fired_specs.add(target_path)
+                try:
+                    callback(target_path, mask, name)
+                except Exception:
+                    pass
+            for spec in promoted:
+                if spec.target not in fired_specs:
+                    try:
+                        spec.callback(spec.target, mask, name)
+                    except Exception:
+                        pass
 
     def _on_readable(self) -> None:
         if self._fd < 0:
@@ -176,28 +337,7 @@ class InotifyWatcher:
                 break
         if not chunks:
             return
-        buf = b"".join(chunks)
-        offset = 0
-        total = len(buf)
-        while offset + _EVENT_HEADER.size <= total:
-            wd, mask, _cookie, length = _EVENT_HEADER.unpack_from(buf, offset)
-            offset += _EVENT_HEADER.size
-            if offset + length > total:
-                break
-            raw_name = buf[offset : offset + length].rstrip(b"\x00")
-            offset += length
-            name = os.fsdecode(raw_name) if raw_name else ""
-            if mask & IN_IGNORED:
-                entries = self._wd_to_callbacks.pop(wd, [])
-                for p, _ in entries:
-                    if self._path_to_wd.get(p) == wd:
-                        self._path_to_wd.pop(p, None)
-                continue
-            for watched_path, callback in list(self._wd_to_callbacks.get(wd, ())):
-                try:
-                    callback(watched_path, mask, name)
-                except Exception:
-                    pass
+        self._dispatch_events(b"".join(chunks))
 
     def close(self) -> None:
         if self._fd >= 0:
@@ -214,6 +354,7 @@ class InotifyWatcher:
             self._fd = -1
         self._wd_to_callbacks.clear()
         self._path_to_wd.clear()
+        self._targets.clear()
 
     def __enter__(self) -> InotifyWatcher:
         return self

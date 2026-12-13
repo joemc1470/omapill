@@ -126,6 +126,7 @@ class DictationAdapter:
         self._enabled_event = asyncio.Event()
         self._audio_proc: asyncio.subprocess.Process | None = None
         self._audio_task: asyncio.Task[None] | None = None
+        self._stopping_task: asyncio.Task[None] | None = None
 
         self.state: dict[str, Any] = self._blank_state()
 
@@ -154,12 +155,17 @@ class DictationAdapter:
         self.state["enabled"] = enabled
         if enabled:
             self._enabled_event.set()
+            if not self._audio_meter:
+                self._stop_audio_meter_nowait()
+                self.state["bars"] = [0.0] * BAR_COUNT
+            elif self.state["state"] == "listening":
+                self._ensure_audio_meter()
         else:
             self._enabled_event.clear()
             self._stop_audio_meter_nowait()
             self.state = self._blank_state()
             if self.activities is not None:
-                self.activities.clear_source("dictation")
+                self.activities.clear_source("dictation", trusted=True)
         self._notify()
 
     def _notify(self) -> None:
@@ -220,7 +226,7 @@ class DictationAdapter:
                 "priority": 88,
                 "click_op": "dictation.toggle",
                 "click_args": {},
-            })
+            }, trusted=True)
         elif st == "transcribing":
             self.activities.set_activity({
                 "id": "dictation.live",
@@ -233,7 +239,7 @@ class DictationAdapter:
                 "priority": 86,
                 "click_op": None,
                 "click_args": None,
-            })
+            }, trusted=True)
         elif st == "done":
             self.activities.set_activity({
                 "id": "dictation.live",
@@ -247,9 +253,9 @@ class DictationAdapter:
                 "ttl_sec": 4.0,
                 "click_op": None,
                 "click_args": None,
-            })
+            }, trusted=True)
         else:
-            self.activities.clear_source("dictation")
+            self.activities.clear_source("dictation", trusted=True)
 
     def read_state_file(self) -> dict[str, Any] | None:
         """Read the first existing Superwhisper / Voxtype state JSON file."""
@@ -264,14 +270,37 @@ class DictationAdapter:
                 continue
         return None
 
+    @staticmethod
+    async def _reap_proc(proc: asyncio.subprocess.Process, timeout: float = 2.0) -> None:
+        if proc.returncode is None:
+            try:
+                proc.terminate()
+            except ProcessLookupError:
+                return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=timeout)
+        except Exception:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    return
+            try:
+                await proc.wait()
+            except Exception:
+                pass
+
     def _ensure_audio_meter(self) -> None:
+        if not (self._enabled and self._audio_meter and self.state["state"] == "listening"):
+            return
         if self._audio_task is not None and not self._audio_task.done():
             return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._audio_task = loop.create_task(self._audio_meter_loop())
+        prev = self._stopping_task
+        self._audio_task = loop.create_task(self._audio_meter_loop(prev_task=prev))
 
     def _stop_audio_meter_nowait(self) -> None:
         proc = self._audio_proc
@@ -283,20 +312,37 @@ class DictationAdapter:
         task = self._audio_task
         if task is not None and not task.done():
             task.cancel()
+            self._stopping_task = task
         self._audio_task = None
 
     async def stop_audio_meter(self) -> None:
+        tasks: list[asyncio.Task[None]] = []
+        for t in (self._audio_task, self._stopping_task):
+            if t is not None and t not in tasks:
+                tasks.append(t)
         self._stop_audio_meter_nowait()
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._stopping_task = None
         proc = self._audio_proc
         if proc is not None:
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                if proc.returncode is None:
-                    proc.kill()
-            self._audio_proc = None
+            await self._reap_proc(proc, timeout=2.0)
+            if self._audio_proc is proc:
+                self._audio_proc = None
 
-    async def _audio_meter_loop(self) -> None:
+    async def _audio_meter_loop(self, prev_task: asyncio.Task[None] | None = None) -> None:
+        if prev_task is not None and prev_task is not asyncio.current_task():
+            try:
+                await prev_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if not (self._enabled and self._audio_meter and self.state["state"] == "listening"):
+            return
         cmd = build_audio_capture_cmd(self._which)
         if not cmd:
             return
@@ -309,22 +355,18 @@ class DictationAdapter:
         self._audio_proc = proc
         try:
             assert proc.stdout is not None
-            while self._enabled and self.state["state"] == "listening":
+            while self._enabled and self._audio_meter and self.state["state"] == "listening":
                 chunk = await proc.stdout.readexactly(PCM_CHUNK_BYTES)
                 self.feed_pcm_chunk(chunk)
         except (asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
-            if proc.returncode is None:
-                proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except Exception:
-                if proc.returncode is None:
-                    proc.kill()
+            await self._reap_proc(proc, timeout=2.0)
             if self._audio_proc is proc:
                 self._audio_proc = None
-            if self.state["state"] != "listening":
+            if self._stopping_task is asyncio.current_task():
+                self._stopping_task = None
+            if self.state["state"] != "listening" or not self._audio_meter:
                 self.state["bars"] = [0.0] * BAR_COUNT
 
     async def run_forever(self) -> None:
@@ -346,9 +388,20 @@ class DictationAdapter:
                         if sig != last_signature:
                             last_signature = sig
                             self.update_state(st, snippet=snippet, backend=backend)
+                    elif self.state["state"] == "listening":
+                        # Fail closed on unrecognized state while mic capture is active.
+                        last_signature = None
+                        self.update_state("idle")
+                elif self.state["state"] == "listening":
+                    # Fail closed immediately if state file vanishes or becomes unreadable.
+                    last_signature = None
+                    self.update_state("idle")
                 await asyncio.sleep(self._poll_interval)
             except asyncio.CancelledError:
                 await self.stop_audio_meter()
                 raise
             except Exception:
+                if self.state["state"] == "listening":
+                    last_signature = None
+                    self.update_state("idle")
                 await asyncio.sleep(1.0)
