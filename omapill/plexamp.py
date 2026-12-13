@@ -208,6 +208,98 @@ def local(path: str, params: dict | None = None, timeout=4) -> str:
         return r.read(1_000_000).decode("utf-8", "replace")
 
 
+def verify_local_plexamp(port: int = 32500, proc_root: str | Path = "/proc", uid: int | None = None) -> int:
+    """Verify current UID owns a local Plexamp process listening on 127.0.0.1:<port> before sending tokens."""
+    current_uid = os.getuid() if uid is None else int(uid)
+    root = Path(proc_root)
+    port_hex = f"{port:04X}"
+    loopback_v4 = {"0100007F", "00000000"}
+    loopback_v6 = {"00000000000000000000000001000000", "00000000000000000000000000000000", "0000000000000000FFFF00000100007F"}
+    inodes: set[str] = set()
+    for table, allowed_addrs in (("net/tcp", loopback_v4), ("net/tcp6", loopback_v6)):
+        path = root / table
+        try:
+            lines = path.read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            fields = line.split()
+            if len(fields) < 10:
+                continue
+            local_addr, state, sock_uid, inode = fields[1], fields[3], fields[7], fields[9]
+            if state != "0A" or ":" not in local_addr:
+                continue
+            addr_hex, p_hex = local_addr.rsplit(":", 1)
+            if p_hex.upper() != port_hex or addr_hex.upper() not in allowed_addrs:
+                continue
+            try:
+                if int(sock_uid) != current_uid:
+                    continue
+            except ValueError:
+                continue
+            if inode and inode != "0":
+                inodes.add(inode)
+    if not inodes:
+        raise PermissionError(f"Local Plexamp listener on :{port} is not owned by current user")
+    wanted_targets = {f"socket:[{ino}]" for ino in inodes}
+    matched_non_plexamp = False
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        raise PermissionError("Cannot inspect /proc to verify Plexamp process ownership") from None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            status_text = (entry / "status").read_text(errors="replace")
+        except OSError:
+            continue
+        uid_match = False
+        for sline in status_text.splitlines():
+            if sline.startswith("Uid:"):
+                parts = sline.split()
+                if len(parts) >= 3:
+                    try:
+                        uid_match = int(parts[1]) == current_uid and int(parts[2]) == current_uid
+                    except ValueError:
+                        uid_match = False
+                break
+        if not uid_match:
+            continue
+        fd_dir = entry / "fd"
+        try:
+            fd_entries = list(fd_dir.iterdir())
+        except OSError:
+            continue
+        owns_socket = False
+        for fd_link in fd_entries:
+            try:
+                if os.readlink(fd_link) in wanted_targets:
+                    owns_socket = True
+                    break
+            except OSError:
+                continue
+        if not owns_socket:
+            continue
+        comm = ""
+        cmdline = ""
+        try:
+            comm = (entry / "comm").read_text(errors="replace").strip().lower()
+        except OSError:
+            pass
+        try:
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode("utf-8", errors="replace").lower()
+        except OSError:
+            pass
+        if "plexamp" in comm or "plexamp" in cmdline:
+            return pid
+        matched_non_plexamp = True
+    if matched_non_plexamp:
+        raise PermissionError(f"Process listening on :{port} is not Plexamp")
+    raise PermissionError(f"Could not verify Plexamp process ownership on :{port}")
+
+
 def timeline() -> dict | None:
     return parse_timeline(local("/player/timeline/poll", {"wait": 0, "includeMetadata": 1, "type": "music"}))
 
@@ -312,6 +404,7 @@ class Plex:
         items = queue.get("Metadata") or []
         if not items: raise RuntimeError("Plex returned an empty play queue")
         selected = next((m for m in items if m.get("playQueueItemID") == queue.get("playQueueSelectedItemID")), items[0])
+        verify_local_plexamp()
         local("/player/playback/playMedia", {
             "key": selected["key"], "offset": 0, "type": "music",
             "containerKey": "/playQueues/{}?own=1&window=200".format(queue.get("playQueueID")),

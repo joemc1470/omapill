@@ -1,9 +1,8 @@
 import QtQuick
 import QtQuick.Controls as C
-import QtQuick.Dialogs
-import Quickshell.Io
+import qs.Commons as Commons
 
-// Teleprompter setup: paste or load a script, set the pace, start.
+// Teleprompter setup: paste, drop a text file, or pick via bridge files.pick RPC.
 Card {
     id: card
     title: "Teleprompter"
@@ -14,6 +13,26 @@ Card {
     readonly property int wpm: settings.teleprompterWpm || 140
     property bool draftDirty: false
     property bool syncingText: false
+
+    function decodeFileUri(uri) {
+        const s = String(uri || "");
+        if (s.startsWith("file://")) {
+            try { return decodeURIComponent(s.replace(/^file:\/\//, "")); }
+            catch (e) { return s.replace(/^file:\/\//, ""); }
+        }
+        return s;
+    }
+    function applyImportedText(text) {
+        card.draftDirty = true;
+        area.text = String(text || "").slice(0, 50000);
+        card.save();
+    }
+    function loadFromUri(uri) {
+        const path = decodeFileUri(uri);
+        if (path && card.shelf) {
+            card.shelf.act("files.readText", {path: path, target: "teleprompter"});
+        }
+    }
     function syncSavedText() {
         if (!area) return;
         const saved = settings.teleprompterText || "";
@@ -25,21 +44,36 @@ Card {
     onSettingsChanged: syncSavedText()
     Component.onCompleted: syncSavedText()
     function save() { if (service && area.text !== (settings.teleprompterText || "")) service.setting("teleprompterText", area.text.slice(0, 50000)); }
+
     extras: [
-        IconButton { icon: "file_open"; size: 26; iconSize: 16; Accessible.name: "Load text file"; onClicked: { card.shelf.interacted(); picker.open(); } }
+        IconButton {
+            icon: "file_open"; size: 26; iconSize: 16; Accessible.name: "Load text file"
+            onClicked: card.shelf.act("files.pick", {multiple: false, target: "teleprompter", filters: ["*.txt", "*.md"], readText: true})
+        }
     ]
-    FileDialog {
-        id: picker
-        title: "Load a script"
-        nameFilters: ["Text (*.txt *.md)", "All files (*)"]
-        onAccepted: loader.path = selectedFile.toString().replace(/^file:\/\//, "")
+
+    Connections {
+        target: card.service
+        function onActionResult(action, result, id) {
+            if (!result || result.target !== "teleprompter") return;
+            if ((action === "files.pick" || action === "files.readText") && typeof result.text === "string") {
+                card.applyImportedText(result.text);
+            }
+        }
     }
-    FileView {
-        id: loader
-        blockLoading: false
-        onLoaded: { card.draftDirty = true; area.text = loader.text().slice(0, 50000); card.save(); }
-    }
+
     Timer { id: saveLater; interval: 900; onTriggered: card.save() }
+
+    DropArea {
+        anchors.fill: parent
+        onDropped: drop => {
+            if (drop.hasUrls && drop.urls.length) {
+                card.loadFromUri(drop.urls[0]);
+                drop.acceptProposedAction();
+            }
+        }
+    }
+
     Column {
         anchors.fill: parent
         spacing: 8
@@ -48,10 +82,10 @@ Card {
             clip: true
             C.TextArea {
                 id: area
-                placeholderText: "Paste your script here…"
+                placeholderText: "Paste or drop a script here…"
                 placeholderTextColor: "#636366"
                 wrapMode: TextEdit.Wrap; textFormat: TextEdit.PlainText
-                color: "#f5f5f7"; font.family: "Noto Sans"; font.pixelSize: 11
+                color: "#f5f5f7"; font.family: Commons.Style.font.family; font.pixelSize: 11
                 selectByMouse: true
                 padding: 8
                 background: Rectangle { color: "#0d0d0e"; radius: 10; border.color: area.activeFocus ? "#30d158" : "#1e1e21" }

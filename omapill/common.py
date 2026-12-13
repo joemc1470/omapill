@@ -22,6 +22,7 @@ def runtime_dir() -> Path:
     return (Path(base) if base else directory("cache")) / "omapill-runtime"
 
 def private_dir(path: Path) -> Path:
+    os.umask(0o077)
     if path.is_symlink():
         raise ValueError("Refusing a symlink for private storage")
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -51,12 +52,33 @@ def config():
     value = load_json(directory("config") / "settings.json", {})
     return value if isinstance(value, dict) else {}
 
+
+def load_config_strict() -> dict | None:
+    """Read settings.json, distinguishing a valid empty {} from a parse or read error.
+
+    Returns ``{}`` when the file is absent or contains ``{}``, the parsed dict on
+    success, or ``None`` if the file cannot be read or contains invalid/non-object JSON.
+    """
+    path = directory("config") / "settings.json"
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
+
 def local_file(value: str) -> Path:
     if value.startswith("file:"):
         uri = urlparse(value)
         if uri.netloc not in ("", "localhost"):
             raise ValueError("Only local files can enter the tray")
-        value = unquote(uri.path)
+        raw_path = uri.path + ("#" + uri.fragment if uri.fragment else "")
+        value = unquote(raw_path)
     elif "://" in value:
         raise ValueError("Only local files can enter the tray")
     path = Path(value).expanduser().resolve(strict=True)
@@ -70,7 +92,17 @@ def safe_url(value: str) -> str:
         raise ValueError("A valid HTTPS link is required")
     return value
 
-async def run(*args, data=None, timeout=15, check=True):
+class CommandError(RuntimeError):
+    """Subprocess failure carrying returncode, stdout, and stderr."""
+
+    def __init__(self, message: str, *, returncode: int, stdout: str = "", stderr: str = ""):
+        super().__init__(message)
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+async def run(*args, data=None, timeout=15, check=True, strip_output=True):
     process = await asyncio.create_subprocess_exec(*[str(a) for a in args],
         stdin=asyncio.subprocess.PIPE if data is not None else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
@@ -81,9 +113,17 @@ async def run(*args, data=None, timeout=15, check=True):
             process.kill()
         await process.wait()
         raise
+    decoded_out = out.decode(errors="replace")
+    out_text = decoded_out.strip() if strip_output else decoded_out.rstrip("\r\n")
+    err_text = err.decode(errors="replace").strip()
     if check and process.returncode:
-        raise RuntimeError(err.decode(errors="replace").strip()[:400] or f"{args[0]} failed")
-    return out.decode(errors="replace").strip()
+        raise CommandError(
+            err_text[:400] or f"{args[0]} failed",
+            returncode=process.returncode,
+            stdout=out_text,
+            stderr=err_text,
+        )
+    return out_text
 
 async def rpc(op, data=None, timeout=20):
     reader, writer = await asyncio.open_unix_connection(str(socket_path()), limit=MAX_MESSAGE)

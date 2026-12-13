@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls as C
+import qs.Commons
 
 C.Slider {
     id: root
@@ -16,6 +17,6 @@ C.Slider {
         width: root.pressed ? 16 : 13; height: width; radius: width / 2
         color: "#ffffff"
         visible: root.enabled
-        Behavior on width { NumberAnimation { duration: 100 } }
+        Behavior on width { NumberAnimation { duration: Style.duration(100); easing.type: Easing.OutCubic } }
     }
 }

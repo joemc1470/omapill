@@ -50,7 +50,8 @@ class ApprovalTests(unittest.IsolatedAsyncioTestCase):
         identity = self.new(); waiter = asyncio.create_task(self.a.wait(identity)); await asyncio.sleep(0)
         self.a.close(); self.assertEqual(await waiter, "deny")
     async def test_unknown_provider_rejected(self):
-        with self.assertRaises(ValueError): self.a.create({"provider": "other", "session": "x"})
+        for bad in ("", None, "bad provider", "../evil", "-flag", "x" * 25, "a;rm"):
+            with self.assertRaises(ValueError): self.a.create({"provider": bad, "session": "x"})
 
 class StorageTests(unittest.TestCase):
     def setUp(self):

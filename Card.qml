@@ -1,4 +1,5 @@
 import QtQuick
+import qs.Commons as Commons
 
 // Rounded widget card on the shelf.
 Rectangle {
@@ -10,16 +11,16 @@ Rectangle {
     property alias extras: extraRow.data
     radius: 20
     color: danger ? "#1c0b0a" : "#121214"
-    border.width: 1
-    border.color: danger ? "#ff453a" : "#1e1e21"
+    border.width: activeFocus ? 1.5 : 1
+    border.color: danger ? "#ff453a" : (activeFocus ? Commons.Color.accent : "#1e1e21")
     Row {
         id: header
         visible: card.title !== ""
         x: 14; y: 10
         height: visible ? 22 : 0
         spacing: 6
-        Glyph { text: card.icon; size: 14; visible: card.icon !== ""; color: card.danger ? "#ff6961" : "#8e8e93"; anchors.verticalCenter: parent.verticalCenter }
-        IslandText { text: card.title; font.pixelSize: 11; font.weight: Font.DemiBold; color: card.danger ? "#ff6961" : "#8e8e93"; anchors.verticalCenter: parent.verticalCenter }
+        Glyph { text: card.icon; size: 14; visible: card.icon !== ""; color: card.danger ? "#ff6961" : Commons.Color.muted; anchors.verticalCenter: parent.verticalCenter }
+        IslandText { text: card.title; font.pixelSize: 11; font.weight: Font.DemiBold; color: card.danger ? "#ff6961" : Commons.Color.muted; anchors.verticalCenter: parent.verticalCenter }
     }
     Row {
         id: extraRow
