@@ -104,7 +104,7 @@ class ObsAdapter:
         """Apply settings; immediately wakes or puts the adapter to sleep."""
         if not isinstance(settings, dict):
             raise ValueError("OBS settings must be a dict")
-        enabled = bool(settings.get("obs", settings.get("enabled", False)))
+        enabled = bool(settings.get("obs", settings.get("obsEnabled", settings.get("enabled", False))))
         raw_url = str(settings.get("obsUrl", settings.get("url", DEFAULT_OBS_URL)) or DEFAULT_OBS_URL).strip()
         validate_ws_url(raw_url)
 
@@ -124,7 +124,10 @@ class ObsAdapter:
             self._enabled_event.set()
             if url_or_auth_changed and self._ws is not None and not self._ws.closed:
                 # Trigger reconnect with updated settings on next loop iteration.
-                asyncio.create_task(self._ws.close())
+                try:
+                    asyncio.get_running_loop().create_task(self._ws.close())
+                except RuntimeError:
+                    pass
         else:
             self._enabled_event.clear()
             self._reset_disconnected(clear_error=True)

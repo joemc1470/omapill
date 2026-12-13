@@ -13,20 +13,24 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from .activities import ActivityManager, ModeManager, VALID_MODES
+from .adapters import DictationAdapter, HomelabAdapter, ObsAdapter
+from .adapters.homelab import _format_eta, validate_entity_id, validate_http_url
+from .adapters.ws_client import validate_ws_url
 from .approvals import Approvals
-from .downloads import Downloads
+from .downloads import Downloads, scan_media_captures
 from .calendar import Calendar, upcoming_meetings
 from .common import (MAX_MESSAGE, directory, runtime_dir, private_dir, socket_path, config,
                      atomic_json, run, safe_url, local_file)
 from .inotify import InotifyWatcher
 from .storage import Store, SecretStore
-from . import islandfeeds, plexamp, calmodel, shortcut
+from . import drop_actions, islandfeeds, plexamp, calmodel, shortcut
 from .desktop import (system_status, usage_records, usage_dir, pods_status, pods_path,
                       screenshot_dir, validate_screenshot_dir, taildrop_targets, activity,
                       agent_windows, hyprland_socket_path)
 
 
-SHELF_CARDS = ("files", "nowplaying", "plexamp", "focus", "meetings", "clipboard", "agents", "teleprompter", "controls")
+SHELF_CARDS = ("files", "nowplaying", "plexamp", "focus", "meetings", "clipboard", "agents", "teleprompter", "homelab", "controls")
 
 # Free-placement grid: half-column units (175px wide, matching Shelf.qml's unitWidth) so a card
 # can be Small/Medium/Large/Wide instead of always a full 1x/2x column. Height stays in whole
@@ -34,11 +38,12 @@ SHELF_CARDS = ("files", "nowplaying", "plexamp", "focus", "meetings", "clipboard
 SHELF_SIZES = {"s": (1, 1), "m": (2, 1), "l": (2, 2), "w": (4, 1)}   # size -> (width units, height units)
 SHELF_CARD_SIZES = {
     "files": {"s", "m"}, "nowplaying": {"s", "m", "w"}, "plexamp": {"m"}, "focus": {"s", "m"},
-    "meetings": {"l"}, "clipboard": {"m", "w"}, "agents": {"m"}, "teleprompter": {"m"}, "controls": {"s", "m"},
+    "meetings": {"l"}, "clipboard": {"m", "w"}, "agents": {"m"}, "teleprompter": {"m"},
+    "homelab": {"m", "w"}, "controls": {"s", "m"},
 }
 SHELF_DEFAULT_SIZE = {
     "files": "m", "nowplaying": "m", "plexamp": "m", "focus": "m", "meetings": "l",
-    "clipboard": "m", "agents": "m", "teleprompter": "m", "controls": "s",
+    "clipboard": "m", "agents": "m", "teleprompter": "m", "homelab": "m", "controls": "s",
 }
 GRID_UNIT_COLS = 6    # up to 3 full-width cards, in half-column units
 GRID_MAX_ROWS = 20    # sanity cap; the panel itself only ever shows 2 rows without scrolling
@@ -60,10 +65,49 @@ SOCKET_ALLOWED_OPS = frozenset({
 
 _HYPR_WINDOW_EVENTS = frozenset({"openwindow", "closewindow", "activewindow", "movewindow"})
 _SAFE_FILTER_RE = re.compile(r"^[A-Za-z0-9.*_ -]{1,80}$")
+_PULSE_TO_ALERT = {"idle": "none", "purple": "active", "amber": "quota", "red": "urgent"}
+_SECRET_SETTING_KEYS = frozenset({"obsPassword", "haToken"})
+_ADAPTER_ALIAS_PAIRS = (
+    ("obs", "obsEnabled"),
+    ("homelab", "homelabEnabled"),
+    ("dictation", "dictationEnabled"),
+)
 
 
 def _int_in(low, high):
     return lambda v: isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+
+
+def _valid_pinned_peers(value):
+    return (
+        isinstance(value, list)
+        and len(value) <= 12
+        and all(isinstance(item, str) and bool(drop_actions.PEER_RE.fullmatch(item.strip())) for item in value)
+    )
+
+
+def _valid_ws_url_opt(value):
+    if not isinstance(value, str) or len(value) > 512:
+        return False
+    if not value.strip():
+        return True
+    try:
+        validate_ws_url(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_http_url_opt(value):
+    if not isinstance(value, str) or len(value) > 512:
+        return False
+    if not value.strip():
+        return True
+    try:
+        validate_http_url(value)
+        return True
+    except ValueError:
+        return False
 
 
 def _valid_shelf_layout(value):
@@ -115,12 +159,29 @@ SHELF_SETTINGS = {
     "calendarNotifications": lambda v: isinstance(v, bool),
     "lastCalendarId": lambda v: isinstance(v, str) and 0 < len(v) <= 256,
     "temperatureUnit": lambda v: v in ("celsius", "fahrenheit"),
+    # v2 Modes, DropZones & Opt-in Adapters
+    "autoModes": lambda v: isinstance(v, bool),
+    "pinnedPeers": _valid_pinned_peers,
+    "obsUrl": _valid_ws_url_opt,
+    "obsPassword": lambda v: isinstance(v, str) and len(v) <= 256,
+    "obsAutoMode": lambda v: isinstance(v, bool),
+    "obsMicInput": lambda v: isinstance(v, str) and len(v) <= 128,
+    "haUrl": _valid_http_url_opt,
+    "haToken": lambda v: isinstance(v, str) and len(v) <= 512,
+    "haUseKeyring": lambda v: isinstance(v, bool),
+    "haPollInterval": lambda v: not isinstance(v, bool) and isinstance(v, (int, float)) and 5 <= float(v) <= 300,
+    "haPrinters": lambda v: isinstance(v, list) and len(v) <= 5 and all(isinstance(p, dict) for p in v),
+    "haLights": lambda v: isinstance(v, list) and len(v) <= 20 and all(isinstance(e, str) and len(e) <= 160 for e in v),
+    "haHealthEntities": lambda v: isinstance(v, dict) and len(v) <= 10 and all(isinstance(k, str) and isinstance(val, str) for k, val in v.items()),
+    "dictationAudioMeter": lambda v: isinstance(v, bool),
+    "dictationStateFile": lambda v: isinstance(v, str) and "\x00" not in v and len(v) <= 512,
 }
 
 # Optional third-party integrations. All are off until the user turns them on.
 #   blipMessages: show iMessage toasts from the Blip plugin (reads Notify calls on the session bus).
 #   plexamp:      Plexamp card (reads Plexamp's own sign-in token from its local storage to call your Plex server).
-INTEGRATIONS = ("blipMessages", "plexamp")
+#   obs/obsEnabled, homelab/homelabEnabled, dictation/dictationEnabled: v2 opt-in adapters (0 idle cost when off).
+INTEGRATIONS = ("blipMessages", "plexamp", "obs", "obsEnabled", "homelab", "homelabEnabled", "dictation", "dictationEnabled")
 SHELF_SETTINGS.update({name: (lambda v: isinstance(v, bool)) for name in INTEGRATIONS})
 
 
@@ -204,6 +265,156 @@ class Bridge:
         self.shortcut_registered = ""
         self.shortcut_lock = asyncio.Lock()
         self.state.update(calendarBar=None, calendarView=None, calendarCanWrite=False, shortcutStatus="")
+        # v2 Live-Activity bus, Modes, and strictly opt-in adapters (zero idle cost when disabled).
+        self._homelab_config_error = ""
+        self._normalize_v2_settings(self.state["settings"])
+        self.activities = ActivityManager()
+        self.modes = ModeManager(
+            auto_switch_enabled=self.state["settings"].get("autoModes", True) is not False,
+            on_change=lambda _m: self._on_mode_change(),
+        )
+        self.obs = ObsAdapter(
+            activities=self.activities,
+            modes=self.modes,
+            on_change=lambda _s: self._on_adapter_change(),
+        )
+        self.homelab = HomelabAdapter(
+            activities=self.activities,
+            on_change=lambda _s: self._on_adapter_change(),
+        )
+        self.dictation = DictationAdapter(
+            activities=self.activities,
+            on_change=lambda _s: self._on_adapter_change(),
+        )
+        self._configure_adapters()
+
+    def _normalize_v2_settings(self, settings: dict) -> None:
+        settings.setdefault("welcome", False)
+        for short_key, long_key in _ADAPTER_ALIAS_PAIRS:
+            is_on = (settings.get(short_key) is True) or (settings.get(long_key) is True)
+            settings[short_key] = is_on
+            settings[long_key] = is_on
+        if "pinnedPeers" not in settings or not _valid_pinned_peers(settings.get("pinnedPeers")):
+            settings["pinnedPeers"] = list(drop_actions.DEFAULT_PINNED_TARGETS)
+
+    def _on_adapter_change(self) -> None:
+        if self._published_initial:
+            self.publish()
+
+    def _on_mode_change(self) -> None:
+        try:
+            asyncio.get_running_loop()
+            self.spawn(self.modes.sync_dnd())
+        except RuntimeError:
+            pass
+        if self._published_initial:
+            self.publish()
+
+    def _configure_adapters(self) -> None:
+        settings = self.state["settings"]
+        self.modes.set_auto_switch_enabled(settings.get("autoModes", True) is not False)
+        try:
+            self.obs.configure(settings)
+        except ValueError as err:
+            self.obs.configure({"obs": False})
+            self.obs.state["error"] = str(err)[:160]
+        self._homelab_config_error = ""
+        try:
+            self.homelab.configure(settings)
+        except ValueError as err:
+            self._homelab_config_error = str(err)[:160]
+            self.homelab.configure({"homelab": False})
+            self.homelab.state["error"] = self._homelab_config_error
+        try:
+            self.dictation.configure(settings)
+        except ValueError:
+            self.dictation.configure({"dictation": False})
+
+    def _public_settings(self) -> dict:
+        return {k: v for k, v in self.state["settings"].items() if k not in _SECRET_SETTING_KEYS}
+
+    def _activities_snapshot(self, now: float) -> dict:
+        raw_items = self.activities.snapshot(now=now)
+        items = []
+        for item in raw_items:
+            entry = dict(item)
+            entry["clickOp"] = item.get("click_op")
+            entry["clickArgs"] = item.get("click_args")
+            items.append(entry)
+        return {"items": items, "top": items[0] if items else None}
+
+    def _fleet_snapshot(self, now: float) -> dict:
+        raw = self.activities.fleet_snapshot(now=now, pending_approvals=len(self.approvals.records()))
+        agents = []
+        for a in raw["agents"]:
+            row = dict(a)
+            row["quotaPct"] = a.get("quota_pct")
+            row["windowAddr"] = a.get("window_addr", "")
+            row["approvalsPending"] = a.get("approvals_pending", 0)
+            agents.append(row)
+        inbox = raw["inbox"]
+        unread = int(inbox.get("unread", 0))
+        latest_mail = None
+        if unread > 0 or inbox.get("subject") or inbox.get("sender"):
+            latest_mail = {
+                "from": inbox.get("sender") or inbox.get("agent") or "Fleet",
+                "sender": inbox.get("sender") or "",
+                "subject": inbox.get("subject") or "",
+                "agent": inbox.get("agent") or "",
+                "urgent": bool(inbox.get("urgent", False)),
+                "updatedAt": inbox.get("updated_at", 0.0),
+            }
+        return {
+            **raw,
+            "agents": agents,
+            "unreadMail": unread,
+            "latestMail": latest_mail,
+            "alertLevel": _PULSE_TO_ALERT.get(raw.get("pulse", "idle"), "none"),
+        }
+
+    def _mode_snapshot(self) -> dict:
+        snap = self.modes.snapshot()
+        return {**snap, "active": snap["mode"]}
+
+    def _homelab_snapshot(self) -> dict:
+        hl = self.homelab.snapshot()
+        obs = self.obs.snapshot()
+        obs_view = {**obs, "scene": obs.get("currentScene", "")}
+        printers = []
+        for p in hl.get("printers", []):
+            eta_min = p.get("eta_minutes")
+            printers.append({
+                **p,
+                "eta": _format_eta(eta_min) if eta_min is not None else "",
+                "alert": p.get("error_message") or ("Printer error" if p.get("error") else ""),
+            })
+        lights = [{**l, "entityId": l.get("entity_id", "")} for l in hl.get("lights", [])]
+        unraid_health = (hl.get("health") or {}).get("unraid") or {}
+        unraid_state = str(unraid_health.get("state") or "")
+        unraid_view = {
+            "status": "" if unraid_state.lower() in ("", "unknown") else unraid_state,
+            "arrayPct": 0,
+            "healthy": bool(unraid_health.get("healthy", True)),
+        }
+        return {
+            "enabled": bool(hl.get("enabled") or obs.get("enabled")),
+            "connected": bool(hl.get("connected")),
+            "printers": printers,
+            "lights": lights,
+            "obs": obs_view,
+            "unraid": unraid_view,
+            "health": hl.get("health") or {},
+            "error": hl.get("error") or self._homelab_config_error,
+        }
+
+    def _dictation_snapshot(self) -> dict:
+        d = self.dictation.snapshot()
+        st = d.get("state", "idle")
+        return {
+            **d,
+            "active": st in ("listening", "transcribing", "done"),
+            "mode": d.get("backend", ""),
+        }
 
     def _calendar(self) -> Calendar:
         secrets = getattr(self.store, "secrets", None)
@@ -251,24 +462,37 @@ class Bridge:
         self.state["calendarView"], self.state["calendarBar"] = self.calendar_views(now)
         return {
             **self.state,
+            "settings": self._public_settings(),
             "files": self.store.files(),
             "clipboard": self.store.clipboard(),
             "clipboardStatus": self.store.clipboard_error,
             "approvals": self.approvals.records(),
+            "activities": self._activities_snapshot(now),
+            "fleet": self._fleet_snapshot(now),
+            "mode": self._mode_snapshot(),
+            "homelab": self._homelab_snapshot(),
+            "dictation": self._dictation_snapshot(),
             "now": time.time(),
         }
 
     def redacted_status(self):
         """Redacted status summary returned over the untrusted Unix socket (no clipboard previews, messages, or tokens)."""
+        now = time.time()
+        fleet = self._fleet_snapshot(now)
         return {
             "connected": bool(self.state.get("connected")),
             "started": self.state.get("started"),
-            "now": time.time(),
+            "now": now,
             "approvals": self.approvals.records(),
             "downloadsCount": len(self.state.get("downloads", [])),
             "filesCount": len(self.store.files()),
             "clipboardCount": len(self.store.clipboard()),
             "calendarStatus": self.state.get("calendarStatus", ""),
+            "mode": self.modes.current,
+            "dnd": self.modes.dnd_active,
+            "activitiesCount": len(self.activities.snapshot(now=now)),
+            "fleetUnread": fleet["unreadMail"],
+            "fleetAlertLevel": fleet["alertLevel"],
         }
 
     def publish(self, force_snapshot: bool = False) -> bool:
@@ -323,6 +547,7 @@ class Bridge:
     async def _pick_files(self, data: dict) -> dict:
         """Out-of-process file picker (zenity / kdialog fallback) so QML never opens crashing QtQuick.Dialogs.FileDialog."""
         multiple = bool(data.get("multiple", False))
+        target = str(data.get("target") or "").strip()[:40]
         title = str(data.get("title") or "Choose file").replace("\x00", "")[:120]
         raw_dir = data.get("startDir")
         start_dir = Path(os.environ.get("HOME", str(Path.home())))
@@ -331,7 +556,16 @@ class Bridge:
             if candidate.is_dir():
                 start_dir = candidate
         raw_filter = data.get("filter")
-        file_filter = raw_filter.strip() if isinstance(raw_filter, str) and _SAFE_FILTER_RE.fullmatch(raw_filter.strip()) else ""
+        file_filter = ""
+        if isinstance(raw_filter, str) and _SAFE_FILTER_RE.fullmatch(raw_filter.strip()):
+            file_filter = raw_filter.strip()
+        elif isinstance(data.get("filters"), list):
+            clean_filters = [
+                str(f).strip() for f in data["filters"][:12]
+                if isinstance(f, str) and _SAFE_FILTER_RE.fullmatch(f.strip())
+            ]
+            if clean_filters:
+                file_filter = " ".join(clean_filters)
 
         if shutil.which("zenity"):
             cmd = ["zenity", "--file-selection", "--title", title, "--filename", str(start_dir) + "/"]
@@ -351,15 +585,121 @@ class Bridge:
         out = await run(*cmd, timeout=300, check=False)
         lines = [line.strip() for line in out.splitlines() if line.strip()]
         if not lines:
-            return {"cancelled": True, "files": [], "path": ""}
+            return {"cancelled": True, "files": [], "path": "", "file": "", "target": target}
         paths = [local_file(item) for item in lines[:50]]
-        if data.get("addToTray"):
+        if data.get("addToTray") or target == "tray":
             self.store.add_files([str(p) for p in paths])
             self.publish()
-        result = {"cancelled": False, "files": [str(p) for p in paths], "path": str(paths[0])}
+        result = {
+            "cancelled": False,
+            "files": [str(p) for p in paths],
+            "path": str(paths[0]),
+            "file": str(paths[0]),
+            "target": target,
+        }
         if data.get("readText"):
             result["text"] = paths[0].read_bytes()[:200_000].decode("utf-8", errors="replace")[:50000]
         return result
+
+    async def _handle_obs_action(self, data: dict) -> dict:
+        action = str(data.get("action") or "").strip()
+        if action in ("toggleMute", "toggle_mic_mute", "toggleMicMute"):
+            return await self.obs.toggle_mic_mute(data.get("input"))
+        if action in ("toggleRecord", "toggle_record"):
+            return await self.obs.toggle_record()
+        if action in ("toggleStream", "toggle_stream"):
+            return await self.obs.toggle_stream()
+        if action in ("scene", "setScene", "set_scene"):
+            scene = data.get("scene") or data.get("sceneName") or ""
+            return await self.obs.set_scene(scene)
+        raise ValueError("Unknown OBS action: " + action)
+
+    async def _handle_homelab_toggle_light(self, data: dict) -> dict:
+        entity_id = validate_entity_id(str(data.get("entityId") or data.get("entity_id") or "").strip())
+        if entity_id.startswith("scene."):
+            res = await self.homelab.activate_scene(entity_id)
+        elif entity_id.startswith("switch."):
+            res = await self.homelab.call_service("switch", "toggle", entity_id)
+        else:
+            res = await self.homelab.toggle_light(entity_id)
+        self.homelab._wakeup_event.set()
+        return res
+
+    async def _handle_drop_action(self, data: dict) -> dict:
+        action = str(data.get("action") or "").strip().lower()
+        files = data.get("files") if "files" in data else data.get("paths", [])
+        if action in ("taildrop", "drop.taildrop"):
+            raw_target = str(data.get("target") or data.get("peer") or "").strip()
+            peer = drop_actions.validate_peer_name(raw_target)
+            targets = await taildrop_targets()
+            resolved_peer = peer
+            allowed_ids = {t["id"] for t in targets if isinstance(t, dict) and t.get("id")}
+            if peer not in allowed_ids:
+                hit = next(
+                    (t["id"] for t in targets if isinstance(t, dict) and str(t.get("name", "")).lower() == peer.lower()),
+                    None,
+                )
+                if hit:
+                    resolved_peer = hit
+            res = await drop_actions.send_taildrop_many(files, resolved_peer, allowed_targets=allowed_ids, runner=run)
+            self.state["notice"] = f"Sent {res['count']} file" + ("" if res["count"] == 1 else "s") + f" to {resolved_peer}"
+            return res
+        if action in ("ocr", "drop.ocr"):
+            resolved = drop_actions.validate_dropped_paths(files)
+            img = next((p for p in resolved if p.suffix.lower() in drop_actions.IMAGE_EXTENSIONS), resolved[0])
+            res = await drop_actions.ocr_image_to_clipboard(str(img), runner=run)
+            self.state["notice"] = f"OCR copied ({res['chars']} chars)"
+            return res
+        if action in ("strip_compress", "compress", "drop.strip_compress"):
+            resolved = drop_actions.validate_dropped_paths(files)
+            img = next((p for p in resolved if p.suffix.lower() in drop_actions.IMAGE_EXTENSIONS), resolved[0])
+            res = await drop_actions.strip_exif_and_compress(str(img), runner=run)
+            self.store.add_files([res["output"]])
+            self.state["notice"] = "Cleaned " + Path(res["output"]).name
+            return res
+        if action in ("zip", "zip_and_copy", "drop.zip_and_copy"):
+            res = await drop_actions.zip_and_copy_paths(files, runner=run)
+            self.store.add_files([res["archive"]])
+            self.state["notice"] = "Zipped " + str(res["count"]) + " files"
+            return res
+        if action in ("slicer", "open_slicer", "drop.open_slicer"):
+            res = await drop_actions.open_in_slicer(files, runner=run)
+            self.state["notice"] = "Opening in " + res["displayName"]
+            return res
+        raise ValueError("Unknown drop action: " + action)
+
+    async def _handle_activity_click(self, data: dict) -> dict:
+        aid = str(data.get("id") or "").strip()
+        items = self.activities.snapshot()
+        found = next((item for item in items if item["id"] == aid), None) if aid else None
+        click_op = (found.get("click_op") if found else None) or data.get("clickOp") or data.get("click_op")
+        click_args = (found.get("click_args") if found else None)
+        if click_args is None:
+            raw_args = data.get("clickArgs", data.get("click_args"))
+            click_args = raw_args if isinstance(raw_args, dict) else {}
+        if not click_op or not isinstance(click_op, str):
+            return {"status": "ok", "ignored": True}
+        if click_op == "obs.toggle_record":
+            return await self.obs.toggle_record()
+        if click_op == "obs.toggle_stream":
+            return await self.obs.toggle_stream()
+        if click_op == "obs.toggle_mic_mute":
+            return await self.obs.toggle_mic_mute(click_args.get("input"))
+        if click_op == "obs.action":
+            return await self._handle_obs_action(click_args)
+        if click_op == "homelab.toggleLight":
+            return await self._handle_homelab_toggle_light(click_args)
+        if click_op == "homelab.open":
+            return {"status": "ok", "action": "homelab.open", "args": click_args}
+        if click_op == "dictation.toggle":
+            return {"status": "ok", "action": "dictation.toggle"}
+        if click_op == "window.focus":
+            return await self.dispatch("window.focus", click_args)
+        if click_op == "agent.focus":
+            return await self.dispatch("agent.focus", click_args)
+        if click_op == "mode.set":
+            return await self.dispatch("mode.set", click_args)
+        raise ValueError("Unsupported activity click action: " + str(click_op))
 
     async def dispatch(self, op, data):
         if not isinstance(data, dict):
@@ -528,17 +868,82 @@ class Bridge:
             self.state["usage"] = usage_records()
         elif op == "agent.focus":
             windows = await agent_windows()
-            if data.get("id") not in {w["id"] for w in windows}:
+            target_id = str(data.get("id") or "").strip()
+            hit = next((w for w in windows if w["id"] == target_id), None)
+            if hit is None and target_id:
+                hit = next((w for w in windows if str(w.get("provider", "")).lower() == target_id.lower()), None)
+            if hit is None:
                 raise ValueError("Agent window is no longer available")
-            await run("hyprctl", "dispatch", "focuswindow", "address:" + data["id"])
+            await run("hyprctl", "dispatch", "focuswindow", "address:" + hit["id"])
+        elif op == "window.focus":
+            address = str(data.get("address") or data.get("windowAddr") or "").strip()
+            if not re.fullmatch(r"0x[0-9a-fA-F]{1,16}", address):
+                raise ValueError("Invalid window address")
+            await run("hyprctl", "dispatch", "focuswindow", "address:" + address)
         elif op == "activity.refresh":
             self.state["activity"] = await activity()
+        elif op == "activity.set":
+            rec = self.activities.set_activity(data)
+            self.publish()
+            return rec
+        elif op == "activity.clear":
+            if data.get("source") and not data.get("id"):
+                cleared = self.activities.clear_source(str(data["source"]))
+            else:
+                cleared = self.activities.clear_activity(str(data.get("id") or ""))
+            self.publish()
+            return {"status": "ok", "cleared": cleared}
+        elif op == "activity.click":
+            res = await self._handle_activity_click(data)
+            self.publish()
+            return res
+        elif op == "agent.status":
+            if data.get("clear") is True:
+                cleared = self.activities.clear_agent_status(str(data.get("agent") or ""))
+                self.publish()
+                return {"status": "ok", "cleared": cleared}
+            rec = self.activities.set_agent_status(data)
+            self.publish()
+            return rec
+        elif op == "fleet.inbox":
+            rec = self.activities.push_fleet_inbox(data)
+            self.publish()
+            return rec
+        elif op == "mode.set":
+            self.modes.set_mode(
+                data.get("mode"),
+                auto=bool(data.get("auto", False)),
+                source=data.get("source"),
+            )
+            await self.modes.sync_dnd()
+            self.publish()
+            return self._mode_snapshot()
+        elif op == "obs.action":
+            res = await self._handle_obs_action(data)
+            self.publish()
+            return res
+        elif op == "homelab.toggleLight":
+            res = await self._handle_homelab_toggle_light(data)
+            self.publish()
+            return res
+        elif op == "drop.classify":
+            files = data.get("files") if "files" in data else data.get("paths", [])
+            return drop_actions.classify_dropped_files(
+                files,
+                pinned_targets=self.state["settings"].get("pinnedPeers"),
+            )
+        elif op == "drop.action":
+            res = await self._handle_drop_action(data)
+            self.publish()
+            return res
         elif op == "settings.set":
             allowed = {"transparent", "hover", "welcome", "calendarIds", "screenshotDirectory"} | set(SHELF_SETTINGS)
             key = data.get("key")
             value = data.get("value")
             if key not in allowed:
                 raise ValueError("Unknown setting")
+            if key in ("transparent", "hover", "welcome") and not isinstance(value, bool):
+                raise ValueError("Invalid value for " + key)
             if key == "calendarIds" and not (isinstance(value, list) and all(isinstance(x, str) for x in value)):
                 raise ValueError("Calendar selection must be a list")
             if key == "screenshotDirectory":
@@ -546,6 +951,11 @@ class Bridge:
             if key in SHELF_SETTINGS and not SHELF_SETTINGS[key](value):
                 raise ValueError("Invalid value for " + key)
             self.state["settings"][key] = value
+            for short_key, long_key in _ADAPTER_ALIAS_PAIRS:
+                if key == short_key:
+                    self.state["settings"][long_key] = value
+                elif key == long_key:
+                    self.state["settings"][short_key] = value
             atomic_json(directory("config") / "settings.json", self.state["settings"])
             if key == "calendarIds":
                 self.spawn(self.refresh_calendar())
@@ -559,6 +969,13 @@ class Bridge:
                     self.blip_proc.terminate()   # stop reading the notification bus right away
             if key == "plexamp":
                 self.plexamp_wakeup.set()
+            if key in (
+                "autoModes", "obs", "obsEnabled", "obsUrl", "obsPassword", "obsAutoMode", "obsMicInput",
+                "homelab", "homelabEnabled", "haUrl", "haToken", "haUseKeyring", "haPollInterval",
+                "haPrinters", "haLights", "haHealthEntities",
+                "dictation", "dictationEnabled", "dictationAudioMeter", "dictationStateFile",
+            ):
+                self._configure_adapters()
         elif op.startswith("imessage.") and not self.enabled("blipMessages"):
             raise ValueError("The Blip integration is off (setting blipMessages)")
         elif op.startswith("plexamp.") and not self.enabled("plexamp"):
@@ -1027,6 +1444,8 @@ class Bridge:
                     disk_cfg = config()
                     if disk_cfg and not initial and "settings" in slices:
                         self.state["settings"] = disk_cfg
+                        self._normalize_v2_settings(self.state["settings"])
+                        self._configure_adapters()
 
                 if full_tick or "system" in slices:
                     old = self.state["system"]
@@ -1050,9 +1469,9 @@ class Bridge:
 
                 if full_tick or "screenshots" in slices:
                     folder = screenshot_dir(self.state["settings"])
-                    shots = {str(p) for p in folder.glob("screenshot-*.png")} if folder.is_dir() else set()
+                    shots = scan_media_captures(folder)
                     if not initial:
-                        self.store.add_files(list(shots - self.last_shots))
+                        self.store.add_files(sorted(shots - self.last_shots))
                     self.last_shots = shots
 
                 if full_tick or "downloads" in slices:
@@ -1167,6 +1586,9 @@ class Bridge:
             self.spawn(self.blip_loop())
             self.spawn(self.weather_loop())
             self.spawn(self.plexamp_loop())
+            self.spawn(self.obs.run_forever())
+            self.spawn(self.homelab.run_forever())
+            self.spawn(self.dictation.run_forever())
             self.spawn(self.reminder_loop())
             self.spawn(self.apply_shortcut())
             self.publish(force_snapshot=True)
@@ -1178,6 +1600,7 @@ class Bridge:
             if self.watcher is not None:
                 self.watcher.close()
                 self.watcher = None
+            await self.dictation.stop_audio_meter()
             await self.release_shortcut()
             self.approvals.close()
             if server is not None:

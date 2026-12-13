@@ -142,7 +142,7 @@ class DictationAdapter:
     def configure(self, settings: dict[str, Any]) -> None:
         if not isinstance(settings, dict):
             raise ValueError("Dictation settings must be a dict")
-        enabled = bool(settings.get("dictation", settings.get("enabled", False)))
+        enabled = bool(settings.get("dictation", settings.get("dictationEnabled", settings.get("enabled", False))))
         self._audio_meter = bool(settings.get("dictationAudioMeter", settings.get("audioMeter", True)))
         custom_path = settings.get("dictationStateFile", settings.get("stateFile"))
         if isinstance(custom_path, str) and custom_path.strip():

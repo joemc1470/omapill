@@ -351,7 +351,7 @@ class ActivityManager:
             raise ValueError("unread count must be a non-negative integer")
 
         sender = _clean_text(
-            payload.get("sender", payload.get("latest_sender", "")), 80, "sender"
+            payload.get("sender", payload.get("latest_sender", payload.get("from", ""))), 80, "sender"
         )
         subject = _clean_text(
             payload.get("subject", payload.get("latest_subject", "")), 200, "subject"

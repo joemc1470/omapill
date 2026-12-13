@@ -81,10 +81,11 @@ def normalize_pinned_targets(raw: Any = None) -> list[str]:
     return result or list(DEFAULT_PINNED_TARGETS)
 
 
-def detect_slicer(which: Callable[[str], str | None] = shutil.which) -> tuple[str, str] | None:
+def detect_slicer(which: Callable[[str], str | None] | None = None) -> tuple[str, str] | None:
     """Return ``(binary_name, display_name)`` for the first installed 3D slicer, or None."""
+    lookup = which or shutil.which
     for binary, display in SLICER_CANDIDATES:
-        if which(binary):
+        if lookup(binary):
             return binary, display
     return None
 
@@ -93,9 +94,10 @@ def classify_dropped_files(
     paths: list[str],
     *,
     pinned_targets: list[str] | tuple[str, ...] | None = None,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Inspect dropped local files and return contextual smart DropZones actions."""
+    lookup = which or shutil.which
     resolved = validate_dropped_paths(paths)
     targets = normalize_pinned_targets(pinned_targets)
 
@@ -151,7 +153,7 @@ def classify_dropped_files(
             "label": "OCR to Clipboard",
             "icon": "document_scanner",
             "category": "image",
-            "available": bool(which("tesseract")),
+            "available": bool(lookup("tesseract")),
             "args": {},
         })
         actions.append({
@@ -178,7 +180,7 @@ def classify_dropped_files(
 
     # 4. 3D Print files (.stl, .3mf, .obj) -> Open in Slicer + Send to X13 + Upload to Printer
     if any_3d:
-        slicer = detect_slicer(which)
+        slicer = detect_slicer(lookup)
         actions.append({
             "id": "print3d.open_slicer",
             "op": "drop.open_slicer",
@@ -244,17 +246,18 @@ async def ocr_image_to_clipboard(
     path: str,
     *,
     runner=run,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Run ``tesseract`` on a validated local image and copy recognized text via ``wl-copy``."""
+    lookup = which or shutil.which
     resolved = validate_dropped_paths([path])[0]
     if resolved.suffix.lower() not in IMAGE_EXTENSIONS:
         raise ValueError("OCR requires an image file (.png, .jpg, .jpeg, .webp)")
-    if not which("tesseract"):
+    if not lookup("tesseract"):
         raise RuntimeError("tesseract is not installed")
     # Pass resolved absolute path (starts with '/') and '--' safety guard where supported.
     text = await runner("tesseract", str(resolved), "stdout", timeout=60)
-    if which("wl-copy"):
+    if lookup("wl-copy"):
         await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=text.encode("utf-8"), timeout=10)
     return {"status": "ok", "path": str(resolved), "text": text, "chars": len(text)}
 
@@ -326,9 +329,10 @@ async def strip_exif_and_compress(
     output_dir: Path | None = None,
     quality: int = 85,
     runner=run,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Strip EXIF/metadata and compress an image into a new clean sibling/output file."""
+    lookup = which or shutil.which
     resolved = validate_dropped_paths([path])[0]
     ext = resolved.suffix.lower()
     if ext not in IMAGE_EXTENSIONS:
@@ -338,7 +342,7 @@ async def strip_exif_and_compress(
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_path = dest_dir / f"{resolved.stem}-clean{ext}"
 
-    tool = "magick" if which("magick") else ("convert" if which("convert") else None)
+    tool = "magick" if lookup("magick") else ("convert" if lookup("convert") else None)
     if tool:
         await runner(tool, str(resolved), "-strip", "-quality", str(q), str(out_path), timeout=60)
         method = tool
@@ -399,12 +403,13 @@ async def zip_and_copy_paths(
     output_dir: Path | None = None,
     archive_name: str | None = None,
     runner=run,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Create a ZIP bundle of dropped files and copy its path to the Wayland clipboard."""
+    lookup = which or shutil.which
     zip_path = create_zip_bundle(paths, output_dir=output_dir, archive_name=archive_name)
     copied = False
-    if which("wl-copy"):
+    if lookup("wl-copy"):
         await runner("wl-copy", "--type", "text/plain;charset=utf-8", data=str(zip_path).encode("utf-8"), timeout=10)
         copied = True
     return {
@@ -419,14 +424,15 @@ async def open_in_slicer(
     paths: list[str],
     *,
     runner=run,
-    which: Callable[[str], str | None] = shutil.which,
+    which: Callable[[str], str | None] | None = None,
 ) -> dict[str, Any]:
     """Open 3D print model(s) in the first installed slicer (OrcaSlicer / Bambu Studio / PrusaSlicer)."""
+    lookup = which or shutil.which
     resolved = validate_dropped_paths(paths)
     models = [p for p in resolved if p.suffix.lower() in PRINT_3D_EXTENSIONS]
     if not models:
         raise ValueError("No 3D print files (.stl, .3mf, .obj) found")
-    slicer = detect_slicer(which)
+    slicer = detect_slicer(lookup)
     if slicer is None:
         raise RuntimeError("No supported slicer found (orca-slicer, bambu-studio, prusa-slicer)")
     binary, display = slicer

@@ -91,7 +91,20 @@ Item {
     function weatherTint(code, day) { return code <= 1 ? (day ? "#ffd60a" : "#bfd4ff") : (code >= 51 ? "#64d2ff" : "#d1d1d6"); }
     function activityTint(a) {
         if (!a || !a.tint) return Commons.Color.accent;
-        return a.tint;
+        const map = {
+            accent: Commons.Color.accent,
+            purple: "#bf5af2",
+            amber: "#ff9f0a",
+            red: "#ff453a",
+            green: "#30d158",
+            blue: "#0a84ff",
+            cyan: "#64d2ff",
+            neutral: "#d1d1d6",
+            orange: "#ff9f0a",
+            pink: "#ff375f"
+        };
+        const key = String(a.tint).toLowerCase();
+        return map[key] !== undefined ? map[key] : a.tint;
     }
 
     readonly property var activeLocale: Qt.locale(Commons.I18n.formatLocale)

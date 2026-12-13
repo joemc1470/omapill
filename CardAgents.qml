@@ -19,7 +19,7 @@ Card {
     function stateColor(s) {
         const k = String(s || "").toLowerCase();
         if (k === "running" || k === "active" || k === "working") return "#bf5af2";
-        if (k === "approval" || k === "blocked" || k === "error" || k === "urgent") return "#ff453a";
+        if (k === "approval" || k === "blocked" || k === "error" || k === "urgent" || k === "alert") return "#ff453a";
         if (k === "quota" || k === "waiting") return "#ff9f0a";
         if (k === "ready" || k === "online" || k === "done") return "#30d158";
         return "#636366";

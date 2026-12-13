@@ -341,7 +341,7 @@ class HomelabAdapter:
     def configure(self, settings: dict[str, Any]) -> None:
         if not isinstance(settings, dict):
             raise ValueError("Homelab settings must be a dict")
-        enabled = bool(settings.get("homelab", settings.get("enabled", False)))
+        enabled = bool(settings.get("homelab", settings.get("homelabEnabled", settings.get("enabled", False))))
         raw_url = str(settings.get("haUrl", settings.get("url", "")) or "").strip()
         if enabled or raw_url:
             if raw_url:

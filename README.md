@@ -1,6 +1,6 @@
-# OmaPill
+# OmaPill v2.0
 
-A Dynamic-Island-style pill for the [Omarchy](https://omarchy.org/) bar. The compact pill shows the date, time and weather, plus whatever is happening right now: music, volume, a meeting about to start, a focus timer. Hover or click it and it morphs into a shelf of widget cards.
+A Dynamic-Island-style pill for the [Omarchy](https://omarchy.org/) bar. The compact pill anchors date, time, and weather in the center while prioritized live activities — AI agent fleet pulses & approvals, voice dictation waveform, OBS LIVE/REC, 3D printer progress, downloads, meetings, music, and OSD — claim the sides. Hover, click, scroll, middle-click, or right-click to interact without friction.
 
 ![Compact island](docs/screenshots/compact.png)
 
@@ -12,18 +12,21 @@ Screenshots are rendered offscreen from `tools/preview` with a fictional calenda
 
 ## Features
 
-- **Compact island**: date · time · weather in the middle; live activities on the sides (album art or a pending approval on the left; volume/brightness/mic OSD, the next calendar event, the focus timer or an audio waveform on the right).
-- **Shelf of cards** (up to three per row; choose and reorder them with the ▦ button):
-  - **Now Playing**: any MPRIS player, with art, seek, shuffle/repeat, player switch and PipeWire output picker.
-  - **Calendar**: Google Calendar month grid, day view, reminders and quick add (Alt+Shift+Space). Ported from [OmaCal](https://github.com/crmne/omacal).
-  - **File Tray**: drag files in and out, open, copy, pin; new screenshots land here; Taildrop send if you use Tailscale. Removing an entry never deletes the file.
-  - **Clipboard**: text and image history, search, encrypted pins (needs an unlocked Secret Service keyring; no plaintext fallback).
-  - **Focus**: a focus/break timer with an optional chime.
-  - **Agents**: Claude Code and Codex usage from Omarchy's usage collectors, and a list of running agent terminals to jump to.
-  - **Teleprompter**: scrolling text at a set words-per-minute.
-  - **Controls**: volume, brightness, battery, AirPods (optional), CPU activity and a screenshot button.
-- **Drop zones**: drag a file onto the island to send it to the Tray, copy it, or Taildrop it.
-- **Agent approvals** (optional, see below): answer Claude Code and Codex permission prompts from the island.
+- **Compact island & micro-gestures**: zero-aim top-edge hit target (`y = 0`), wheel volume / `Shift+wheel` brightness, middle-click Play/Pause (or Mic Mute in Streaming/Meeting mode), right-click quick Mode switcher, minute-aligned idle clock, and lazy-loaded expanded shelf for near-zero idle battery impact.
+- **Modes (`coding` · `streaming` · `meeting` · `focus`)**: switch from the shelf header, right-click menu, or CLI (`omapill mode <name>`), with optional automatic DND syncing (`omarchy-dnd` / `makoctl`) and auto-switching for OBS/meetings.
+- **Generic Live-Activity push bus & AI Agent Fleet**: push any live status/progress pill via `omapill activity set|clear`, track Claude / Codex / AGY / Juno / Izzy via `omapill agent status` and `omapill fleet inbox`, and answer agent approvals with `Y`/`N`/`D`/`J`/`Esc`.
+- **Shelf of cards** (free-placement grid with S/M/L/W sizes, keyboard shortcuts `1-9`, `/`, `E`, `Esc`, and a ⚙ Settings popover):
+  - **Now Playing**: unified MPRIS + optional Plexamp (`♡`, stations, playlists) with a 2-column Wide deck and inline PipeWire output picker.
+  - **Calendar**: Google Calendar month grid, day view, reminders and quick add (`Alt+Shift+Space`). Ported from [OmaCal](https://github.com/crmne/omacal).
+  - **File Tray**: drag files in and out, out-of-process file picker (`zenity`/`kdialog`), auto-captured screenshots & screen recordings (`screenshot-*.png`, `recording-*.mp4|mkv|webm`), downloads, and Taildrop.
+  - **Clipboard**: disk-backed history, search (`/`), 2-column Wide preview pane, and keyring-encrypted pins.
+  - **Focus**: focus/break timer with optional chime.
+  - **Agents**: unified AI fleet status, unread fleet-mail banner, 1-click window jump, and Omarchy usage collectors (Claude, Codex, Antigravity).
+  - **Homelab & Studio** *(opt-in)*: OBS Studio LIVE/REC + scene/mic controls, up to 5 Home Assistant 3D printers, 1-tap studio lights/scenes, and Unraid health.
+  - **Teleprompter**: scrolling script with keyboard controls (`Space`, `Up`/`Down`, `R`, `Esc`).
+  - **Controls**: live-throttled volume & brightness sliders, battery/AirPods glance, and quick screenshot.
+- **Smart DropZones**: drag one or many files onto the top edge to Tray, Copy, multi-file Taildrop (with pinned peers), OCR images to clipboard (`tesseract`), Strip EXIF & Compress, Zip & Copy, or open `.stl`/`.3mf`/`.obj` models in your 3D slicer.
+- **Event-driven backend**: Linux `inotify` + Hyprland `.socket2.sock` events, slice-hashed delta publishing (zero JSON frames on unchanged ticks), Unix socket allowlist with redacted `status`, and opt-in adapters that sleep on `asyncio.Event` when disabled.
 
 ## Requirements
 
@@ -59,9 +62,9 @@ The commands below use:
 OMAPILL=~/.config/omarchy/plugins/io.github.joemc1470.omapill
 ```
 
-## Use
+## Use & CLI
 
-Hover to peek, click to pin open, Escape or a click outside closes it. You can also summon it:
+Hover to peek, click to pin open, right-click for Modes, scroll for volume (`Shift+scroll` for brightness), or summon via Omarchy:
 
 ```sh
 omarchy-shell shell summon io.github.joemc1470.omapill '{}'
@@ -69,27 +72,44 @@ omarchy-shell shell summon io.github.joemc1470.omapill '{"tab":"Files"}'        
 omarchy-shell shell summon io.github.joemc1470.omapill '{"mode":"teleprompter"}'
 omarchy-shell shell summon io.github.joemc1470.omapill '{"mode":"tray"}'          # choose widgets
 omarchy-shell shell summon io.github.joemc1470.omapill '{"mode":"quickadd"}'      # new calendar event
+omarchy-shell shell summon io.github.joemc1470.omapill '{"mode":"modes"}'         # mode switcher
+```
+
+v2 companion CLI commands (over the allowlisted Unix socket):
+
+```sh
+omapill activity set build.1 "Building" --progress 0.6 --tint cyan --ttl 60
+omapill activity clear build.1
+omapill agent status claude working --task "Refactoring bridge" --quota 42
+omapill fleet inbox --unread 2 --sender izzy --subject "Wave 2 ready"
+omapill mode streaming
+omapill doctor
+```
+
+Multi-host Tailscale deployment & version-skew check:
+
+```sh
+python3 scripts/deploy.py --dry-run --validate --hosts local,x13,p14
 ```
 
 ## Configuration
 
-Settings live in `~/.config/omapill/settings.json`. The shelf and its cards write most of them for you. To change one from a terminal while the shell is running:
-
-```sh
-python3 -B $OMAPILL/bin/omapill rpc settings.set '{"key":"temperatureUnit","value":"celsius"}'
-```
+Settings live in `~/.config/omapill/settings.json`. Use the shelf's ⚙ Settings popover (or edit `settings.json` directly — changes reload via `inotify`). Privileged operations like `settings.set` are restricted to the trusted UI channel, not the Unix socket.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `shelfCards` | `["nowplaying","focus"]` | Cards on the shelf, in order |
+| `shelfCards` | `["nowplaying","focus"]` | Cards on the shelf, in order (`homelab` available when OBS/Homelab enabled) |
+| `welcome` | `false` | Opt-in login greeting animation |
+| `autoModes` | `true` | Auto-switch Modes on OBS live / upcoming meetings |
+| `pinnedPeers` | `["x13","p14","iphone","tower"]` | Pinned Taildrop quick targets in DropZones |
 | `temperatureUnit` | from your locale | `celsius` or `fahrenheit` |
 | `focusMinutes` / `breakMinutes` / `focusSound` | 25 / 5 / true | Focus timer |
 | `alertLeadMinutes` | 15 | How early an event without a reminder appears in the island |
 | `calendarNotifications` | true | Desktop notifications for Google reminders |
 | `quickAddShortcut` | `ALT + SHIFT + SPACE` | Quick-add bind; empty string turns it off |
 | `teleprompterWpm` | 140 | Teleprompter speed |
-| `blipMessages` | false | Optional integration, see below |
-| `plexamp` | false | Optional integration, see below |
+| `blipMessages` / `plexamp` | `false` | Optional integrations |
+| `obs` (`obsEnabled`) / `homelab` (`homelabEnabled`) / `dictation` (`dictationEnabled`) | `false` | Opt-in v2 adapters (sleep on `asyncio.Event` when off) |
 
 **Weather** uses the location you set for Omarchy's weather (`omarchy-weather-location`) and [Open-Meteo](https://open-meteo.com/). With no location set, OmaPill shows no weather; it never guesses where you are.
 

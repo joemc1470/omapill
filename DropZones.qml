@@ -43,8 +43,12 @@ Item {
         return base;
     }
 
-    // Merge pinned peers (X13, P14, iPhone, Tower) with live Taildrop targets cleanly.
-    readonly property var pinnedPeerNames: ["X13", "P14", "iPhone", "Tower"]
+    // Merge pinned peers (X13, P14, iPhone, Tower, or settings.pinnedPeers) with live Taildrop targets cleanly.
+    readonly property var defaultPinnedPeers: ["X13", "P14", "iPhone", "Tower"]
+    readonly property var pinnedPeerNames: {
+        const custom = snapshot.settings && Array.isArray(snapshot.settings.pinnedPeers) ? snapshot.settings.pinnedPeers : [];
+        return custom.length ? custom : defaultPinnedPeers;
+    }
     readonly property var mergedTargets: {
         const live = Array.isArray(snapshot.targets) ? snapshot.targets : [];
         const byName = {};
