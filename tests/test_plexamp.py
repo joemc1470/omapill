@@ -67,11 +67,13 @@ class PlexampTests(unittest.TestCase):
         self.assertEqual(plexamp.unsnappy(bytes([8, 3 << 2]) + b"abcd" + bytes([0b000_000_01, 4])), b"abcdabcd")
         with self.assertRaises(ValueError): plexamp.unsnappy(bytes([4, 0b01, 9]))
     def test_find_token_from_log(self):
+        from pathlib import Path
         from test_plex_tokens import ACCOUNT, account, batch, record
         with tempfile.TemporaryDirectory() as tmp:
-            open(os.path.join(tmp, "000003.log"), "wb").write(record(batch(1, [(ACCOUNT, account("AbCdEfGhIjKlMnOpQrSt"))])))
+            log = Path(tmp) / "000003.log"
+            log.write_bytes(record(batch(1, [(ACCOUNT, account("AbCdEfGhIjKlMnOpQrSt"))])))
             self.assertEqual(plexamp.find_token(tmp), "AbCdEfGhIjKlMnOpQrSt")
-            open(os.path.join(tmp, "000003.log"), "wb").write(b'nothing here')
+            log.write_bytes(b'nothing here')
             self.assertEqual(plexamp.find_token(tmp), "")
     def test_play_rejects_unknown_kinds(self):
         plex = plexamp.Plex({"address": "h", "machineIdentifier": "m"}, "t" * 20)

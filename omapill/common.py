@@ -22,6 +22,7 @@ def runtime_dir() -> Path:
     return (Path(base) if base else directory("cache")) / "omapill-runtime"
 
 def private_dir(path: Path) -> Path:
+    os.umask(0o077)
     if path.is_symlink():
         raise ValueError("Refusing a symlink for private storage")
     path.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -56,7 +57,8 @@ def local_file(value: str) -> Path:
         uri = urlparse(value)
         if uri.netloc not in ("", "localhost"):
             raise ValueError("Only local files can enter the tray")
-        value = unquote(uri.path)
+        raw_path = uri.path + ("#" + uri.fragment if uri.fragment else "")
+        value = unquote(raw_path)
     elif "://" in value:
         raise ValueError("Only local files can enter the tray")
     path = Path(value).expanduser().resolve(strict=True)

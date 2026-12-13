@@ -50,13 +50,15 @@ class SocketTests(unittest.IsolatedAsyncioTestCase):
         self.bridge.store.add_files([str(source)])
         identity = self.bridge.store.files()[0]["id"]
         with patch("omapill.bridge.taildrop_targets", AsyncMock(return_value=[{"id": "100.1.1.1"}])), patch("omapill.bridge.run", AsyncMock()) as command:
-            with self.assertRaises(RuntimeError): await rpc("taildrop.send", {"id": identity, "target": "evil; rm"})
+            with self.assertRaises(RuntimeError): await rpc("taildrop.send", {"id": identity, "target": "100.1.1.1"})
+            with self.assertRaises(ValueError): await self.bridge.dispatch("taildrop.send", {"id": identity, "target": "evil; rm"})
             command.assert_not_called()
     async def test_copy_preserves_unusual_filename_as_argument(self):
         source = Path(self.tmp.name) / "$(echo bad); 'file.txt"; source.write_text("test")
         self.bridge.store.add_files([str(source)])
         with patch("omapill.bridge.run", AsyncMock()) as command:
-            await rpc("files.open", {"id": self.bridge.store.files()[0]["id"]})
+            with self.assertRaises(RuntimeError): await rpc("files.open", {"id": self.bridge.store.files()[0]["id"]})
+            await self.bridge.dispatch("files.open", {"id": self.bridge.store.files()[0]["id"]})
             command.assert_awaited_once_with("xdg-open", source.resolve())
 
 class ShelfSettingsTests(unittest.IsolatedAsyncioTestCase):

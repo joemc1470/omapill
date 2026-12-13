@@ -2,22 +2,28 @@ from __future__ import annotations
 import asyncio
 import base64
 import fcntl
+import hashlib
 import json
 import os
+import re
 import shutil
 import signal
 import sys
+import threading
 import time
+import uuid
 from pathlib import Path
 from .approvals import Approvals
 from .downloads import Downloads
 from .calendar import Calendar, upcoming_meetings
 from .common import (MAX_MESSAGE, directory, runtime_dir, private_dir, socket_path, config,
                      atomic_json, run, safe_url, local_file)
-from .storage import Store
+from .inotify import InotifyWatcher
+from .storage import Store, SecretStore
 from . import islandfeeds, plexamp, calmodel, shortcut
-import uuid
-from .desktop import system_status, usage_records, pods_status, screenshot_dir, taildrop_targets, activity, agent_windows
+from .desktop import (system_status, usage_records, usage_dir, pods_status, pods_path,
+                      screenshot_dir, validate_screenshot_dir, taildrop_targets, activity,
+                      agent_windows, hyprland_socket_path)
 
 
 SHELF_CARDS = ("files", "nowplaying", "plexamp", "focus", "meetings", "clipboard", "agents", "teleprompter", "controls")
@@ -37,8 +43,28 @@ SHELF_DEFAULT_SIZE = {
 GRID_UNIT_COLS = 6    # up to 3 full-width cards, in half-column units
 GRID_MAX_ROWS = 20    # sanity cap; the panel itself only ever shows 2 rows without scrolling
 
+# Explicit allowlist for operations permitted over the Unix socket (`bridge.sock`).
+# Privileged operations (taildrop.sendPath, files.open, files.pick, calendar.create,
+# clipboard.preview, settings.set, approval.resolve, etc.) are ONLY accepted over trusted stdin.
+SOCKET_ALLOWED_OPS = frozenset({
+    "approval.wait",
+    "clipboard.capture",
+    "download.update",
+    "activity.set",
+    "activity.clear",
+    "agent.status",
+    "fleet.inbox",
+    "mode.set",
+    "status",
+})
+
+_HYPR_WINDOW_EVENTS = frozenset({"openwindow", "closewindow", "activewindow", "movewindow"})
+_SAFE_FILTER_RE = re.compile(r"^[A-Za-z0-9.*_ -]{1,80}$")
+
+
 def _int_in(low, high):
     return lambda v: isinstance(v, int) and not isinstance(v, bool) and low <= v <= high
+
 
 def _valid_shelf_layout(value):
     """shelfLayout: {cardId: [col, row]} or {cardId: [col, row, size]} — explicit free-placement
@@ -73,6 +99,7 @@ def _valid_shelf_layout(value):
                 occupied.add(cell)
     return True
 
+
 # Island shelf settings (Droppy-style UI): key -> validator.
 SHELF_SETTINGS = {
     "shelfCards": lambda v: isinstance(v, list) and len(v) <= len(SHELF_CARDS) and len(set(v)) == len(v) and all(x in SHELF_CARDS for x in v),
@@ -100,18 +127,46 @@ SHELF_SETTINGS.update({name: (lambda v: isinstance(v, bool)) for name in INTEGRA
 def battery_plug_changed(old, current):
     """True only on plug/unplug. Near full, batteries flap between "Charging" and
     "Not charging"; treating that as an event kept the island stuck on the OSD."""
-    if not old or not current: return False
+    if not old or not current:
+        return False
     return (old.get("status") == "Discharging") != (current.get("status") == "Discharging")
+
+
+def _slice_hash(value) -> bytes:
+    raw = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str).encode("utf-8")
+    return hashlib.blake2b(raw, digest_size=16).digest()
+
+
+async def _terminate_proc(proc, timeout: float = 3.0) -> None:
+    if proc.returncode is None:
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            pass
+
 
 class Bridge:
     def __init__(self, store=None, emit=None):
-        self.store = store or Store()
+        self.store = store or Store(defer_pins=True)
         self.emit = emit or (lambda value: print(json.dumps(value, ensure_ascii=False), flush=True))
         self.approvals = Approvals(self.publish)
-        self.state = {"system": {}, "usage": [], "pods": None, "meetings": [], "calendarStatus": "Not connected",
-                      "calendarList": [], "downloads": [], "targets": [], "activity": [], "notice": "",
-                      "started": time.time(), "settings": config(), "connected": True,
-                      "messages": [], "weather": None}
+        self.state = {
+            "system": {}, "usage": [], "pods": None, "meetings": [], "calendarStatus": "Not connected",
+            "calendarList": [], "downloads": [], "targets": [], "activity": [], "notice": "",
+            "started": time.time(), "settings": config(), "connected": True,
+            "messages": [], "weather": None,
+        }
         self.popups = islandfeeds.PopupTracker()
         self.blip_proc = None
         self.state["plexamp"] = {"available": False}
@@ -123,7 +178,18 @@ class Bridge:
         self.last_shots = set()
         self.download_tracker = Downloads()
         self.calendar_lock = asyncio.Lock()
+        self.calendar_token_lock = threading.Lock()
         self.key_lock = asyncio.Lock()
+        self.state_dirty = asyncio.Event()
+        self.dirty_slices: set[str] = set()
+        self.poll_interval = 30.0
+        self.blip_wakeup = asyncio.Event()
+        self.plexamp_wakeup = asyncio.Event()
+        self.watcher: InotifyWatcher | None = None
+        self._watched_screenshot_dir: Path | None = None
+        self._hypr_events_connected = False
+        self._published_initial = False
+        self._slice_hashes: dict[str, bytes] = {}
         self.last_volume = None
         self.osd_until = 0
         # Calendar model (see calmodel.py): events stay private; the snapshot carries views.
@@ -139,6 +205,18 @@ class Bridge:
         self.shortcut_lock = asyncio.Lock()
         self.state.update(calendarBar=None, calendarView=None, calendarCanWrite=False, shortcutStatus="")
 
+    def _calendar(self) -> Calendar:
+        secrets = getattr(self.store, "secrets", None)
+        return Calendar(
+            secret_store=secrets if isinstance(secrets, SecretStore) else None,
+            token_lock=self.calendar_token_lock,
+        )
+
+    def mark_dirty(self, *slices: str) -> None:
+        if slices:
+            self.dirty_slices.update(slices)
+        self.state_dirty.set()
+
     def enabled(self, integration):
         return self.state["settings"].get(integration) is True
 
@@ -153,26 +231,66 @@ class Bridge:
         if self.view_cache[0] != key:
             try:
                 view = calmodel.month_view(month, self.events, now)
-                view["calendars"] = [{"id": c["id"], "name": c["name"], "color": c["color"], "writable": c.get("writable", False)}
-                                     for c in self.calendar_meta]
+                view["calendars"] = [
+                    {"id": c["id"], "name": c["name"], "color": c["color"], "writable": c.get("writable", False)}
+                    for c in self.calendar_meta
+                ]
             except Exception as error:   # a model bug must never take the island down
                 self.emit({"type": "error", "error": "Calendar view: " + str(error)[:200]})
                 view = None
             self.view_cache = (key, view)
         # The bar's "in 12m" is recomputed every publish (cheap), so it never lags the view cache.
-        try: bar = calmodel.bar(self.events, now, lead)
-        except Exception: bar = None
+        try:
+            bar = calmodel.bar(self.events, now, lead)
+        except Exception:
+            bar = None
         return self.view_cache[1], bar
 
     def snapshot(self):
         now = time.time()
         self.state["calendarView"], self.state["calendarBar"] = self.calendar_views(now)
-        return {**self.state, "files": self.store.files(), "clipboard": self.store.clipboard(),
-                "clipboardStatus": self.store.clipboard_error,
-                "approvals": self.approvals.records(), "now": time.time()}
+        return {
+            **self.state,
+            "files": self.store.files(),
+            "clipboard": self.store.clipboard(),
+            "clipboardStatus": self.store.clipboard_error,
+            "approvals": self.approvals.records(),
+            "now": time.time(),
+        }
 
-    def publish(self):
-        self.emit({"type": "state", "state": self.snapshot()})
+    def redacted_status(self):
+        """Redacted status summary returned over the untrusted Unix socket (no clipboard previews, messages, or tokens)."""
+        return {
+            "connected": bool(self.state.get("connected")),
+            "started": self.state.get("started"),
+            "now": time.time(),
+            "approvals": self.approvals.records(),
+            "downloadsCount": len(self.state.get("downloads", [])),
+            "filesCount": len(self.store.files()),
+            "clipboardCount": len(self.store.clipboard()),
+            "calendarStatus": self.state.get("calendarStatus", ""),
+        }
+
+    def publish(self, force_snapshot: bool = False) -> bool:
+        """Emit full snapshot on first publish / reconnect, then only changed-slice deltas (zero frames on no-op)."""
+        snap = self.snapshot()
+        new_hashes = {k: _slice_hash(v) for k, v in snap.items() if k != "now"}
+        if force_snapshot or not self._published_initial:
+            self._slice_hashes = new_hashes
+            self._published_initial = True
+            self.emit({"type": "snapshot", "data": snap})
+            return True
+        changed_keys = [k for k, h in new_hashes.items() if self._slice_hashes.get(k) != h]
+        removed_keys = [k for k in self._slice_hashes if k not in new_hashes]
+        if not changed_keys and not removed_keys:
+            return False
+        patch = {k: snap[k] for k in changed_keys}
+        for k in removed_keys:
+            patch[k] = None
+        patch["now"] = snap["now"]
+        self._slice_hashes = new_hashes
+        self.emit({"type": "delta", "patch": patch})
+        return True
 
     def spawn(self, coro):
         task = asyncio.create_task(coro)
@@ -180,41 +298,110 @@ class Bridge:
         task.add_done_callback(self.tasks.discard)
         return task
 
+    async def _load_pins_async(self):
+        if not hasattr(self.store, "load_pins"):
+            return
+        async with self.key_lock:
+            await asyncio.to_thread(self.store.load_pins)
+        self.publish()
+
+    def _read_clip_bytes(self, identity: str) -> tuple[dict, bytes]:
+        if hasattr(self.store, "clip_bytes"):
+            return self.store.clip_bytes(identity)
+        entry = self.store.clip(identity)
+        return entry, base64.b64decode(entry["data"])
+
     async def refresh_agy_usage(self):
         """Antigravity refreshes on its own so a slow or signed-out reader never holds up Claude/Codex."""
-        try: await run("omarchy-agent-usage-update", "--limits-only", "agy", timeout=60)
-        except Exception: return   # not installed / not signed in / timed out: keep the last record
+        try:
+            await run("omarchy-agent-usage-update", "--limits-only", "agy", timeout=60)
+        except Exception:
+            return   # not installed / not signed in / timed out: keep the last record
         self.state["usage"] = usage_records()
         self.publish()
 
+    async def _pick_files(self, data: dict) -> dict:
+        """Out-of-process file picker (zenity / kdialog fallback) so QML never opens crashing QtQuick.Dialogs.FileDialog."""
+        multiple = bool(data.get("multiple", False))
+        title = str(data.get("title") or "Choose file").replace("\x00", "")[:120]
+        raw_dir = data.get("startDir")
+        start_dir = Path(os.environ.get("HOME", str(Path.home())))
+        if isinstance(raw_dir, str) and raw_dir.strip() and "\x00" not in raw_dir:
+            candidate = Path(raw_dir.strip()).expanduser()
+            if candidate.is_dir():
+                start_dir = candidate
+        raw_filter = data.get("filter")
+        file_filter = raw_filter.strip() if isinstance(raw_filter, str) and _SAFE_FILTER_RE.fullmatch(raw_filter.strip()) else ""
+
+        if shutil.which("zenity"):
+            cmd = ["zenity", "--file-selection", "--title", title, "--filename", str(start_dir) + "/"]
+            if multiple:
+                cmd.extend(["--multiple", "--separator=\n"])
+            if file_filter:
+                cmd.extend(["--file-filter", file_filter])
+        elif shutil.which("kdialog"):
+            cmd = ["kdialog", "--title", title, "--getopenfilename", str(start_dir)]
+            if multiple:
+                cmd.extend(["--multiple", "--separate-output"])
+            if file_filter:
+                cmd.append(file_filter)
+        else:
+            raise RuntimeError("Install zenity or kdialog to pick files")
+
+        out = await run(*cmd, timeout=300, check=False)
+        lines = [line.strip() for line in out.splitlines() if line.strip()]
+        if not lines:
+            return {"cancelled": True, "files": [], "path": ""}
+        paths = [local_file(item) for item in lines[:50]]
+        if data.get("addToTray"):
+            self.store.add_files([str(p) for p in paths])
+            self.publish()
+        result = {"cancelled": False, "files": [str(p) for p in paths], "path": str(paths[0])}
+        if data.get("readText"):
+            result["text"] = paths[0].read_bytes()[:200_000].decode("utf-8", errors="replace")[:50000]
+        return result
+
     async def dispatch(self, op, data):
-        if not isinstance(data, dict): raise ValueError("Invalid action data")
-        if op == "status": return self.snapshot()
-        if op == "files.add": self.store.add_files(data.get("files", []))
-        elif op == "files.remove": self.store.remove_file(data["id"])
-        elif op == "files.pin": self.store.pin_file(data["id"], data["pinned"])
-        elif op == "files.open": await run("xdg-open", self.store.file(data["id"]))
+        if not isinstance(data, dict):
+            raise ValueError("Invalid action data")
+        if op == "status":
+            return self.snapshot()
+        if op == "files.add":
+            self.store.add_files(data.get("files", []))
+        elif op == "files.remove":
+            self.store.remove_file(data["id"])
+        elif op == "files.pin":
+            self.store.pin_file(data["id"], data["pinned"])
+        elif op == "files.open":
+            await run("xdg-open", self.store.file(data["id"]))
+        elif op == "files.pick":
+            return await self._pick_files(data)
         elif op == "files.copy":
             await run("wl-copy", "--type", "text/uri-list", data=(self.store.file(data["id"]).as_uri() + "\r\n").encode())
         elif op == "files.copyPaths":
             paths = [local_file(str(f)) for f in data.get("files", [])][:50]
-            if not paths or not all(p.exists() for p in paths): raise ValueError("Only existing local files can be copied")
+            if not paths or not all(p.exists() for p in paths):
+                raise ValueError("Only existing local files can be copied")
             await run("wl-copy", "--type", "text/uri-list", data="".join(p.as_uri() + "\r\n" for p in paths).encode())
             self.state["notice"] = "Copied " + (paths[0].name if len(paths) == 1 else str(len(paths)) + " files")
         elif op == "taildrop.sendPath":
             path = local_file(str(data.get("file", "")))
-            if not path.is_file(): raise ValueError("Only an existing local file can be sent")
+            if not path.is_file():
+                raise ValueError("Only an existing local file can be sent")
             targets = await taildrop_targets()
-            if data.get("target") not in {t["id"] for t in targets}: raise ValueError("Taildrop destination no longer available")
+            if data.get("target") not in {t["id"] for t in targets}:
+                raise ValueError("Taildrop destination no longer available")
             self.state["notice"] = "Sending " + path.name
             self.publish()
             await run("tailscale", "file", "cp", str(path), data["target"] + ":", timeout=600)
             self.state["notice"] = "Sent " + path.name
-        elif op == "taildrop.targets": self.state["targets"] = await taildrop_targets()
+        elif op == "taildrop.targets":
+            self.state["targets"] = await taildrop_targets()
         elif op == "taildrop.send":
             path = self.store.file(data["id"])
             targets = await taildrop_targets()
-            if data["target"] not in {t["id"] for t in targets}: raise ValueError("Taildrop destination no longer available")
+            if data["target"] not in {t["id"] for t in targets}:
+                raise ValueError("Taildrop destination no longer available")
             self.state["notice"] = "Sending " + path.name
             self.publish()
             await run("tailscale", "file", "cp", str(path), data["target"] + ":", timeout=600)
@@ -228,31 +415,36 @@ class Bridge:
         elif op == "clipboard.capture":
             self.store.capture(str(data["mime"]), base64.b64decode(data["data"], validate=True), bool(data.get("sensitive")))
         elif op == "clipboard.preview":
-            entry = self.store.clip(data["id"])
-            return {"id": entry["id"], "url": ("data:" + entry["mime"] + ";base64," + entry["data"]) if entry["mime"].startswith("image/") else ""}
-        elif op == "clipboard.copy":
-            entry = self.store.clip(data["id"])
-            await run("wl-copy", "--type", entry["mime"], data=base64.b64decode(entry["data"]))
+            entry, raw = self._read_clip_bytes(data["id"])
+            url = ("data:" + entry["mime"] + ";base64," + base64.b64encode(raw).decode()) if entry["mime"].startswith("image/") else ""
+            return {"id": entry["id"], "url": url}
+        elif op in ("clipboard.copy", "clipboard.paste"):
+            entry, raw = self._read_clip_bytes(data["id"])
+            await run("wl-copy", "--type", entry["mime"], data=raw)
         elif op == "clipboard.pin":
             async with self.key_lock:
                 if data["pinned"] and self.store.key is None:
                     has_pins = bool(self.store.db.execute("SELECT count(*) FROM pins").fetchone()[0])
                     self.store.key = await asyncio.to_thread(self.store.unlock_key, has_pins)
                 self.store.pin(data["id"], data["pinned"])
-        elif op == "clipboard.delete": self.store.delete_clip(data["id"])
-        elif op == "approval.resolve": return self.approvals.resolve(data["id"], data["fingerprint"], data["decision"])
+        elif op == "clipboard.delete":
+            self.store.delete_clip(data["id"])
+        elif op == "approval.resolve":
+            return self.approvals.resolve(data["id"], data["fingerprint"], data["decision"])
         elif op == "audio.set":
             value = max(0, min(100, int(data["value"])))
             await run("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", str(value) + "%")
             self.state["osd"] = {"label": "Volume", "value": value, "until": time.time() + 2}
-        elif op == "audio.mute": await run("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
+        elif op == "audio.mute":
+            await run("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle")
         elif op == "brightness.set":
             value = max(1, min(100, int(data["value"])))
             await run("brightnessctl", "set", str(value) + "%")
             self.state["osd"] = {"label": "Brightness", "value": value, "until": time.time() + 2}
         elif op == "screenshot":
             mode = data.get("mode", "region")
-            if mode not in ("region", "windows", "fullscreen"): raise ValueError("Invalid screenshot mode")
+            if mode not in ("region", "windows", "fullscreen"):
+                raise ValueError("Invalid screenshot mode")
             await run("omarchy", "capture", "screenshot", mode, "save", timeout=120)
         elif op == "calendar.connect":
             # No file picker: Qt's FileDialog crashed its Quickshell process on this box (2026-09-29).
@@ -267,22 +459,31 @@ class Bridge:
             self.publish()
             script = Path(__file__).resolve().parent.parent / "bin/omapill"
             await run(sys.executable, str(script), "calendar-auth", str(client), timeout=360)
+            if hasattr(self.store, "secrets") and hasattr(self.store.secrets, "invalidate"):
+                self.store.secrets.invalidate("google-calendar")
             await self.refresh_calendar()
-        elif op == "calendar.refresh": await self.refresh_calendar(force_meta=True)
+        elif op == "calendar.refresh":
+            await self.refresh_calendar(force_meta=True)
         elif op == "calendar.list":
-            self.calendar_meta = await asyncio.to_thread(Calendar().calendars)
-            self.calendar_meta_at = time.time()
-            self.state["calendarList"] = self.calendar_meta
+            async with self.calendar_lock:
+                self.calendar_meta = await asyncio.to_thread(self._calendar().calendars)
+                self.calendar_meta_at = time.time()
+                self.state["calendarList"] = self.calendar_meta
         elif op == "calendar.grantWrite":
             self.state["calendarStatus"] = "Grant write access in your browser"
             self.publish()
             script = Path(__file__).resolve().parent.parent / "bin/omapill"
-            try: await run(sys.executable, str(script), "calendar-auth", "--write", timeout=360)
-            finally: await self.refresh_calendar(force_meta=True)   # never leave the status on "…in your browser"
+            try:
+                await run(sys.executable, str(script), "calendar-auth", "--write", timeout=360)
+            finally:
+                if hasattr(self.store, "secrets") and hasattr(self.store.secrets, "invalidate"):
+                    self.store.secrets.invalidate("google-calendar")
+                await self.refresh_calendar(force_meta=True)   # never leave the status on "…in your browser"
         elif op == "calendar.month":
             current = calmodel.day_key(time.time())[:7]
             month = data.get("month")
-            if month == "today": month = None
+            if month == "today":
+                month = None
             elif isinstance(data.get("delta"), int) and not isinstance(data.get("delta"), bool) and abs(data["delta"]) <= 24:
                 month = calmodel.shift_month(self.shown_month(), data["delta"])
             elif not (isinstance(month, str) and len(month) == 7 and month[:4].isdigit() and month[4] == "-" and month[5:].isdigit()
@@ -290,30 +491,36 @@ class Bridge:
                 raise ValueError("Invalid month")
             self.month = None if month == current else month
             start, end = calmodel.fetch_window(self.shown_month(), time.time())
-            if start < self.fetched[0] or end > self.fetched[1]: self.spawn(self.refresh_calendar())
+            if start < self.fetched[0] or end > self.fetched[1]:
+                self.spawn(self.refresh_calendar())
         elif op == "calendar.open":
             event = next((e for e in self.events if e["key"] == data.get("key")), None)
-            if not event: raise ValueError("That event is no longer in the calendar")
+            if not event:
+                raise ValueError("That event is no longer in the calendar")
             link = event.get("join") or event.get("link")
-            if not link: raise ValueError("That event has no link to open")
+            if not link:
+                raise ValueError("That event has no link to open")
             await run("xdg-open", safe_url(link))
         elif op == "calendar.preview":
-            try: return {"ok": True, "text": calmodel.describe_request(calmodel.validate_event(data.get("form"), calmodel.day_key(time.time())))}
-            except ValueError as error: return {"ok": False, "error": str(error)}
+            try:
+                return {"ok": True, "text": calmodel.describe_request(calmodel.validate_event(data.get("form"), calmodel.day_key(time.time())))}
+            except ValueError as error:
+                return {"ok": False, "error": str(error)}
         elif op == "calendar.create":
             request = calmodel.validate_event(data.get("form"), calmodel.day_key(time.time()))
             writable = {c["id"] for c in self.calendar_meta if c.get("writable")} | {"primary"}
-            if request["calendarId"] not in writable: raise ValueError("That calendar is read-only")
-            created = await asyncio.to_thread(Calendar().create, request["calendarId"], calmodel.google_event_body(request))
+            if request["calendarId"] not in writable:
+                raise ValueError("That calendar is read-only")
+            async with self.calendar_lock:
+                created = await asyncio.to_thread(
+                    self._calendar().create, request["calendarId"], calmodel.google_event_body(request)
+                )
             self.state["notice"] = "Added " + request["title"][:60] + " · " + calmodel.describe_request(request)
             self.spawn(self.refresh_calendar())
             self.publish()
             return {"status": "ok", "id": created["id"]}
-        elif op == "shortcut.apply": await self.apply_shortcut()
-        elif op == "calendar.join":
-            meeting = next((e for e in self.state["meetings"] if e["id"] == data["id"]), None)
-            if not meeting or meeting["end"] < time.time(): raise ValueError("Meeting has ended")
-            await run("xdg-open", safe_url(meeting["join"]))
+        elif op == "shortcut.apply":
+            await self.apply_shortcut()
         elif op == "usage.refresh":
             if not (self.agy_refresh and not self.agy_refresh.done()):
                 self.agy_refresh = self.spawn(self.refresh_agy_usage())
@@ -321,33 +528,50 @@ class Bridge:
             self.state["usage"] = usage_records()
         elif op == "agent.focus":
             windows = await agent_windows()
-            if data.get("id") not in {w["id"] for w in windows}: raise ValueError("Agent window is no longer available")
+            if data.get("id") not in {w["id"] for w in windows}:
+                raise ValueError("Agent window is no longer available")
             await run("hyprctl", "dispatch", "focuswindow", "address:" + data["id"])
-        elif op == "activity.refresh": self.state["activity"] = await activity()
+        elif op == "activity.refresh":
+            self.state["activity"] = await activity()
         elif op == "settings.set":
             allowed = {"transparent", "hover", "welcome", "calendarIds", "screenshotDirectory"} | set(SHELF_SETTINGS)
-            if data.get("key") not in allowed: raise ValueError("Unknown setting")
-            if data["key"] == "calendarIds" and not (isinstance(data["value"], list) and all(isinstance(x, str) for x in data["value"])):
+            key = data.get("key")
+            value = data.get("value")
+            if key not in allowed:
+                raise ValueError("Unknown setting")
+            if key == "calendarIds" and not (isinstance(value, list) and all(isinstance(x, str) for x in value)):
                 raise ValueError("Calendar selection must be a list")
-            if data["key"] in SHELF_SETTINGS and not SHELF_SETTINGS[data["key"]](data.get("value")):
-                raise ValueError("Invalid value for " + data["key"])
-            self.state["settings"][data["key"]] = data["value"]
+            if key == "screenshotDirectory":
+                value = validate_screenshot_dir(value)
+            if key in SHELF_SETTINGS and not SHELF_SETTINGS[key](value):
+                raise ValueError("Invalid value for " + key)
+            self.state["settings"][key] = value
             atomic_json(directory("config") / "settings.json", self.state["settings"])
-            if data["key"] == "calendarIds": self.spawn(self.refresh_calendar())
-            if data["key"] == "quickAddShortcut": self.spawn(self.apply_shortcut())
-            if data["key"] == "blipMessages" and not data["value"] and self.blip_proc and self.blip_proc.returncode is None:
-                self.blip_proc.terminate()   # stop reading the notification bus right away
+            if key == "calendarIds":
+                self.spawn(self.refresh_calendar())
+            if key == "quickAddShortcut":
+                self.spawn(self.apply_shortcut())
+            if key == "screenshotDirectory":
+                self._watch_screenshots()
+            if key == "blipMessages":
+                self.blip_wakeup.set()
+                if not value and self.blip_proc and self.blip_proc.returncode is None:
+                    self.blip_proc.terminate()   # stop reading the notification bus right away
+            if key == "plexamp":
+                self.plexamp_wakeup.set()
         elif op.startswith("imessage.") and not self.enabled("blipMessages"):
             raise ValueError("The Blip integration is off (setting blipMessages)")
         elif op.startswith("plexamp.") and not self.enabled("plexamp"):
             raise ValueError("The Plexamp integration is off (setting plexamp)")
         elif op == "imessage.open":
             chat = data.get("chat")
-            if not isinstance(chat, str) or not islandfeeds.CHAT_RE.match(chat): raise ValueError("Invalid conversation id")
+            if not isinstance(chat, str) or not islandfeeds.CHAT_RE.match(chat):
+                raise ValueError("Invalid conversation id")
             shell = str(Path(os.environ.get("OMARCHY_PATH", "/usr/share/omarchy")) / "shell")
             # 1) Blip's toast for this chat is the newest popup: fire its own action (opens the thread).
             if self.popups.newest_is(chat, time.time()):
-                if (await run("qs", "-p", shell, "ipc", "call", "notifications", "invokeLast", check=False)) == "ok": return {"status": "ok"}
+                if (await run("qs", "-p", shell, "ipc", "call", "notifications", "invokeLast", check=False)) == "ok":
+                    return {"status": "ok"}
             # 2) Blip IPC (needs automation=on in ~/.config/blip/bridge.conf), 3) just open Blip.
             answer = await run("qs", "-p", shell, "ipc", "call", islandfeeds.BLIP_ID, "goto", chat.lstrip("+"), check=False)
             if "shown" not in answer:
@@ -356,7 +580,8 @@ class Bridge:
             info = self.state["plexamp"]
             item = next((i for i in info.get("stations", []) + info.get("playlists", [])
                          if i["key"] == data.get("key") and i["kind"] == data.get("kind")), None)
-            if not item: raise ValueError("That station or playlist is no longer offered")
+            if not item:
+                raise ValueError("That station or playlist is no longer offered")
             plex = await asyncio.to_thread(self.plex)
             await asyncio.to_thread(plex.play, item["kind"], item["key"])
             self.spawn(self.plexamp_refresh(force=True))
@@ -372,35 +597,48 @@ class Bridge:
             if current.get("serverId") == data["serverId"] and (current.get("track") or {}).get("ratingKey") == data["ratingKey"]:
                 current["liked"] = data["liked"]
         elif op == "plexamp.open":
-            windows = json.loads(await run("hyprctl", "clients", "-j", check=False) or "[]")
-            win = next((w for w in windows if str(w.get("class", "")).lower() == "plexamp"), None)
-            if win: await run("hyprctl", "dispatch", "focuswindow", "address:" + win["address"])
-            else: await run("gtk-launch", "plexamp", check=False)
+            try:
+                windows = json.loads(await run("hyprctl", "clients", "-j", check=False) or "[]")
+            except ValueError:
+                windows = []
+            if not isinstance(windows, list):
+                windows = []
+            win = next((w for w in windows if isinstance(w, dict) and str(w.get("class", "")).lower() == "plexamp"), None)
+            address = str(win.get("address", "")) if win else ""
+            if win and re.fullmatch(r"0x[0-9a-fA-F]+", address):
+                await run("hyprctl", "dispatch", "focuswindow", "address:" + address)
+            else:
+                await run("gtk-launch", "plexamp", check=False)
         elif op == "download.update":
             entry = {k: data.get(k) for k in ("id", "name", "received", "total", "state", "speed", "path")}
-            if not isinstance(entry["id"], str): raise ValueError("Invalid download id")
+            if not isinstance(entry["id"], str):
+                raise ValueError("Invalid download id")
             entry["updated"] = time.time()
             self.state["downloads"] = [entry] + [e for e in self.state["downloads"] if e["id"] != entry["id"]][:19]
             if entry["state"] == "complete" and entry.get("path"):
                 self.store.add_files([entry["path"]])
-        else: raise ValueError("Unknown action: " + str(op))
+        else:
+            raise ValueError("Unknown action: " + str(op))
         self.publish()
         return {"status": "ok"}
 
     async def refresh_calendar(self, force_meta=False):
         async with self.calendar_lock:
             try:
-                api = Calendar()
+                api = self._calendar()
                 if force_meta or not self.calendar_meta or time.time() - self.calendar_meta_at > 1800:
                     try:
                         self.calendar_meta = await asyncio.to_thread(api.calendars)
                         self.calendar_meta_at = time.time()
                         self.state["calendarList"] = self.calendar_meta
                     except Exception:
-                        if not self.calendar_meta: raise
+                        if not self.calendar_meta:
+                            raise
                 start, end = calmodel.fetch_window(self.shown_month(), time.time())
-                events = await asyncio.to_thread(api.events, self.state["settings"].get("calendarIds", ["primary"]),
-                                                 start, end, self.calendar_meta)
+                events = await asyncio.to_thread(
+                    api.events, self.state["settings"].get("calendarIds", ["primary"]),
+                    start, end, self.calendar_meta,
+                )
                 self.events, self.fetched = events, (start, end)
                 self.events_version += 1
                 self.state["meetings"] = upcoming_meetings(events, time.time())
@@ -408,8 +646,17 @@ class Bridge:
                 self.state["calendarStatus"] = "Updated"
                 self.state["calendarUpdated"] = time.time()
             except Exception as error:
+                if hasattr(error, "close"):
+                    try:
+                        error.close()
+                    except Exception:
+                        pass
                 # HTTP responses and tokens never enter a visible error or log.
-                self.state["calendarStatus"] = "Connect or unlock Google Calendar" if isinstance(error, (RuntimeError, FileNotFoundError)) else "Calendar unavailable; last update retained"
+                self.state["calendarStatus"] = (
+                    "Connect or unlock Google Calendar"
+                    if isinstance(error, (RuntimeError, FileNotFoundError))
+                    else "Calendar unavailable; last update retained"
+                )
             self.publish()
 
     # ---- reminders -> desktop notifications (once per event reminder, across restarts)
@@ -424,11 +671,13 @@ class Bridge:
     def check_reminders(self, now=None):
         """Claim every due reminder (persisted before sending) and return them."""
         now = now or time.time()
-        if self.state["settings"].get("calendarNotifications") is False or not self.events: return []
+        if self.state["settings"].get("calendarNotifications") is False or not self.events:
+            return []
         shown = calmodel.prune_shown(self.load_shown(), now)
         due = calmodel.due_reminders(self.events, now, shown)
         if due:
-            for item in due: shown[item["key"]] = now
+            for item in due:
+                shown[item["key"]] = now
             atomic_json(self.shown_path(), shown)
         return due
 
@@ -438,10 +687,14 @@ class Bridge:
         color = event.get("color") or "#fcb55b"
         icons = private_dir(directory("cache") / "icons")
         icon = icons / ("cal-" + color.lstrip("#").lower()[:6] + "-" + str(day) + ".svg")
-        if not icon.exists(): icon.write_text(calmodel.notification_icon(color, day))
+        if not icon.exists():
+            icon.write_text(calmodel.notification_icon(color, day))
         link = event.get("join") or event.get("link") or ""
-        choice = await run("notify-send", "--app-name=OmaPill", "--icon=" + str(icon), "--action=default=Open",
-                           event["title"], calmodel.notification_body(event, now), timeout=6 * 3600, check=False)
+        choice = await run(
+            "notify-send", "--app-name=OmaPill", "--icon=" + str(icon), "--action=default=Open",
+            "--", event["title"], calmodel.notification_body(event, now),
+            timeout=6 * 3600, check=False,
+        )
         if choice.strip() == "default" and link:
             await run("xdg-open", safe_url(link), check=False)
 
@@ -449,41 +702,56 @@ class Bridge:
         while True:
             try:
                 now = time.time()
-                for item in self.check_reminders(now): self.spawn(self.notify(item, now))
+                for item in self.check_reminders(now):
+                    self.spawn(self.notify(item, now))
             except Exception as error:
                 self.emit({"type": "error", "error": "Reminders: " + str(error)[:200]})
             await asyncio.sleep(15)
 
     # ---- quick-add shortcut (Hyprland, runtime bind; never over a taken one)
     async def apply_shortcut(self):
-        if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not shutil.which("hyprctl"): return
+        if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE") or not shutil.which("hyprctl"):
+            return
         async with self.shortcut_lock:
             text = await run("hyprctl", "binds", check=False, timeout=5)
-            status, code, registered = shortcut.plan(text, self.state["settings"].get("quickAddShortcut"),
-                                                     self.shortcut_registered, self.shortcut_owner)
+            status, code, registered = shortcut.plan(
+                text, self.state["settings"].get("quickAddShortcut"),
+                self.shortcut_registered, self.shortcut_owner,
+            )
             if code:
                 answer = await run("hyprctl", "eval", code, check=False, timeout=5)
-                if answer.strip() == "ok": self.shortcut_registered = registered
-                else: status = "Quick add: could not bind the shortcut. Check your Hyprland configuration."
+                if answer.strip() == "ok":
+                    self.shortcut_registered = registered
+                else:
+                    status = "Quick add: could not bind the shortcut. Check your Hyprland configuration."
             self.state["shortcutStatus"] = status
             self.publish()
 
     async def release_shortcut(self):
-        if not self.shortcut_registered: return
-        try: await run("hyprctl", "eval", shortcut.release_code(self.shortcut_registered, self.shortcut_owner), check=False, timeout=3)
-        except Exception: pass
+        if not self.shortcut_registered:
+            return
+        try:
+            await run("hyprctl", "eval", shortcut.release_code(self.shortcut_registered, self.shortcut_owner), check=False, timeout=3)
+        except Exception:
+            pass
         self.shortcut_registered = ""
 
     async def blip_loop(self):
         """Blip message toasts (seen on the session bus) -> state["messages"], newest first."""
         while True:
             if not self.enabled("blipMessages"):
-                if self.state["messages"]: self.state["messages"] = []; self.publish()
-                await asyncio.sleep(5)
+                if self.state["messages"]:
+                    self.state["messages"] = []
+                    self.publish()
+                self.blip_wakeup.clear()
+                if not self.enabled("blipMessages"):
+                    await self.blip_wakeup.wait()
                 continue
             try:
-                proc = await asyncio.create_subprocess_exec(*islandfeeds.MONITOR_CMD, stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MAX_MESSAGE)
+                proc = await asyncio.create_subprocess_exec(
+                    *islandfeeds.MONITOR_CMD, stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=MAX_MESSAGE,
+                )
             except OSError:
                 return   # no busctl: the island simply shows no iMessage activity
             self.children.append(proc)
@@ -491,21 +759,31 @@ class Bridge:
             try:
                 while self.enabled("blipMessages"):
                     line = await proc.stdout.readline()
-                    if not line or not self.enabled("blipMessages"): break
-                    try: toast = self.popups.feed(json.loads(line))
-                    except ValueError: continue
-                    if not toast: continue
+                    if not line or not self.enabled("blipMessages"):
+                        break
+                    try:
+                        toast = self.popups.feed(json.loads(line))
+                    except ValueError:
+                        continue
+                    if not toast:
+                        continue
                     self.state["messages"] = [toast] + [m for m in self.state["messages"] if m["id"] != toast["id"]][:4]
                     self.publish()
             finally:
-                if proc.returncode is None: proc.terminate()
-                await proc.wait()
-                self.children.remove(proc)
+                await _terminate_proc(proc, timeout=3.0)
+                if proc in self.children:
+                    self.children.remove(proc)
                 self.blip_proc = None
-            await asyncio.sleep(5)
+            self.blip_wakeup.clear()
+            if self.enabled("blipMessages"):
+                try:
+                    await asyncio.wait_for(self.blip_wakeup.wait(), timeout=5)
+                except asyncio.TimeoutError:
+                    pass
 
     def plex(self, server=None):
-        if not self.plex_token: self.plex_token = plexamp.find_token()
+        if not self.plex_token:
+            self.plex_token = plexamp.find_token()
         server = plexamp.trusted_server(server if server is not None else self.plex_server, self.plex_token)
         return plexamp.Plex(server, self.plex_token)
 
@@ -522,17 +800,27 @@ class Bridge:
         info = self.state["plexamp"]
         try:
             tl = await asyncio.to_thread(plexamp.timeline)
-        except Exception:
-            if info.get("available"): self.state["plexamp"] = {"available": False}; self.publish()
+        except Exception as error:
+            if hasattr(error, "close"):
+                try:
+                    error.close()
+                except Exception:
+                    pass
+            if info.get("available"):
+                self.state["plexamp"] = {"available": False}
+                self.publish()
             return False
-        if not tl: return True
+        if not tl:
+            return True
         self.plex_server = tl["server"]
         track = tl["track"] or {}
         server_changed = tl["server"].get("machineIdentifier") != info.get("serverId")
         changed = server_changed or track.get("ratingKey") != (info.get("track") or {}).get("ratingKey")
-        next_info = dict(info, available=True, state=tl["state"], shuffle=tl["shuffle"], repeat=tl["repeat"],
-                         serverId=tl["server"].get("machineIdentifier"),
-                         track={k: track.get(k) for k in ("ratingKey", "title", "artist", "album", "year")} if track else None)
+        next_info = dict(
+            info, available=True, state=tl["state"], shuffle=tl["shuffle"], repeat=tl["repeat"],
+            serverId=tl["server"].get("machineIdentifier"),
+            track={k: track.get(k) for k in ("ratingKey", "title", "artist", "album", "year")} if track else None,
+        )
         stale = force or changed or time.time() - info.get("extrasAt", 0) > 600
         if stale and track.get("ratingKey"):
             try:
@@ -544,7 +832,14 @@ class Bridge:
                     next_info["extrasAt"] = time.time()
                 next_info["artistKey"], next_info["error"] = track.get("artistKey"), ""
             except Exception as error:
-                if getattr(error, "code", None) == 401: self.plex_token = ""   # re-read after a sign-in change
+                code = getattr(error, "code", None)
+                if hasattr(error, "close"):
+                    try:
+                        error.close()
+                    except Exception:
+                        pass
+                if code == 401:
+                    self.plex_token = ""   # re-read after a sign-in change
                 next_info["error"] = "Plex server unavailable" if not isinstance(error, ValueError) else str(error)
         public = {k: v for k, v in next_info.items()}
         if public != info:
@@ -555,60 +850,224 @@ class Bridge:
     async def plexamp_loop(self):
         while True:
             if not self.enabled("plexamp"):
-                if self.state["plexamp"].get("available"): self.state["plexamp"] = {"available": False}; self.publish()
+                if self.state["plexamp"].get("available"):
+                    self.state["plexamp"] = {"available": False}
+                    self.publish()
                 self.plex_token = ""
-                await asyncio.sleep(5)
+                self.plexamp_wakeup.clear()
+                if not self.enabled("plexamp"):
+                    await self.plexamp_wakeup.wait()
                 continue
-            try: up = await self.plexamp_refresh()
-            except Exception: up = False
-            await asyncio.sleep(3 if up else 15)
+            try:
+                up = await self.plexamp_refresh()
+            except Exception:
+                up = False
+            self.plexamp_wakeup.clear()
+            try:
+                await asyncio.wait_for(self.plexamp_wakeup.wait(), timeout=3 if up else 15)
+            except asyncio.TimeoutError:
+                pass
 
     async def weather_loop(self):
         while True:
             try:
                 location = islandfeeds.weather_location()
                 if not location:   # no Omarchy weather location set: show no weather, check again later
-                    if self.state["weather"]: self.state["weather"] = None; self.publish()
+                    if self.state["weather"]:
+                        self.state["weather"] = None
+                        self.publish()
                     await asyncio.sleep(60)
                     continue
                 unit = islandfeeds.temperature_unit(self.state["settings"])
                 weather = await asyncio.to_thread(islandfeeds.fetch_weather, location, unit)
-                if not weather: raise ValueError("unexpected weather response")
+                if not weather:
+                    raise ValueError("unexpected weather response")
                 weather["updated"] = time.time()
                 self.state["weather"], self.state["weatherError"] = weather, ""
                 self.publish()
                 await asyncio.sleep(900)   # cached 15 min
             except Exception as error:
+                if hasattr(error, "close"):
+                    try:
+                        error.close()
+                    except Exception:
+                        pass
                 self.state["weatherError"] = type(error).__name__ + ": " + str(error)[:120]
                 await asyncio.sleep(60)    # keep the last reading; retry soon
+
+    def _watch_screenshots(self) -> None:
+        if not self.watcher or not self.watcher.available:
+            return
+        folder = screenshot_dir(self.state["settings"])
+        if self._watched_screenshot_dir and self._watched_screenshot_dir != folder:
+            self.watcher.unwatch(self._watched_screenshot_dir)
+        self._watched_screenshot_dir = folder
+        self.watcher.watch_target(folder, lambda *_: self.mark_dirty("screenshots"))
+
+    def _setup_watchers(self) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+            self.watcher = InotifyWatcher(loop)
+        except Exception:
+            self.watcher = None
+            return
+        if not self.watcher.available:
+            return
+        self._watch_screenshots()
+        self.watcher.watch_target(self.download_tracker.folder, lambda *_: self.mark_dirty("downloads"))
+        self.watcher.watch_target(usage_dir(), lambda *_: self.mark_dirty("usage"))
+        self.watcher.watch_target(pods_path(), lambda *_: self.mark_dirty("pods"))
+        self.watcher.watch_target(directory("config") / "settings.json", lambda *_: self.mark_dirty("settings"))
+        for backlight in Path("/sys/class/backlight").glob("*/brightness"):
+            self.watcher.watch(backlight, lambda *_: self.mark_dirty("system"))
+
+    async def hyprland_event_loop(self):
+        """Listen to Hyprland .socket2.sock window events instead of polling hyprctl/ps every 2s."""
+        if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            return
+        backoff = 1.0
+        while True:
+            sock = hyprland_socket_path(".socket2.sock")
+            if sock is None:
+                self._hypr_events_connected = False
+                await asyncio.sleep(backoff)
+                backoff = min(30.0, backoff * 2.0)
+                continue
+            writer = None
+            try:
+                reader, writer = await asyncio.open_unix_connection(str(sock))
+                self._hypr_events_connected = True
+                backoff = 1.0
+                while True:
+                    line = await reader.readline()
+                    if not line:
+                        break
+                    event_name = line.decode("utf-8", errors="replace").split(">>", 1)[0].strip()
+                    if event_name in _HYPR_WINDOW_EVENTS:
+                        self.mark_dirty("windows")
+            except asyncio.CancelledError:
+                self._hypr_events_connected = False
+                if writer is not None:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+                raise
+            except OSError:
+                pass
+            finally:
+                self._hypr_events_connected = False
+                if writer is not None:
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+            await asyncio.sleep(backoff)
+            backoff = min(30.0, backoff * 2.0)
+
+    async def wl_paste_loop(self, kind: str, mime: str):
+        """Supervise wl-paste --watch with capped exponential backoff on exit."""
+        script = Path(__file__).resolve().parent.parent / "bin/omapill"
+        backoff = 1.0
+        while True:
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "wl-paste", "--type", kind, "--watch", str(script), "capture", mime,
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                )
+            except OSError:
+                return
+            self.children.append(proc)
+            started = time.monotonic()
+            try:
+                await proc.wait()
+            except asyncio.CancelledError:
+                await _terminate_proc(proc, timeout=3.0)
+                raise
+            finally:
+                if proc in self.children:
+                    self.children.remove(proc)
+            if time.monotonic() - started > 30.0:
+                backoff = 1.0
+            await asyncio.sleep(backoff)
+            backoff = min(30.0, backoff * 2.0)
+
+    async def _wait_for_poll_tick(self) -> None:
+        if self.state_dirty.is_set():
+            self.state_dirty.clear()
+            return
+        dirty_task = asyncio.create_task(self.state_dirty.wait())
+        sleep_task = asyncio.create_task(asyncio.sleep(self.poll_interval))
+        try:
+            done, pending = await asyncio.wait({dirty_task, sleep_task}, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                task.result()
+        except asyncio.CancelledError:
+            dirty_task.cancel()
+            sleep_task.cancel()
+            await asyncio.gather(dirty_task, sleep_task, return_exceptions=True)
+            raise
+        finally:
+            self.state_dirty.clear()
 
     async def poll(self):
         initial = True
         while True:
             try:
-                old = self.state["system"]
-                current = await system_status()
-                if old.get("volume") and current.get("volume") and current["volume"] != old["volume"]:
-                    self.state["osd"] = {"label": "Volume", "value": current["volume"]["percent"], "until": time.time() + 2}
-                elif old.get("brightness") is not None and current.get("brightness") != old["brightness"]:
-                    self.state["osd"] = {"label": "Brightness", "value": current["brightness"], "until": time.time() + 2}
-                if battery_plug_changed(old.get("battery"), current.get("battery")):
-                    self.state["osd"] = {"label": current["battery"]["status"], "value": current["battery"]["percent"], "until": time.time() + 4}
-                self.state.update(system=current, usage=usage_records(), pods=pods_status(), agentWindows=await agent_windows())
-                folder = screenshot_dir()
-                shots = {str(p) for p in folder.glob("screenshot-*.png")} if folder.is_dir() else set()
-                if not initial:
-                    self.store.add_files(list(shots - self.last_shots))
-                self.last_shots, initial = shots, False
-                fallback, completed = self.download_tracker.scan()
-                if completed: self.store.add_files(completed)
-                browser = [e for e in self.state["downloads"] if not e["id"].startswith("file:") and e["updated"] > time.time() - 3600]
-                names = {e["name"] for e in browser if e["updated"] > time.time() - 10}
-                self.state["downloads"] = browser + [e for e in fallback if e["name"] not in names]
+                slices = set(self.dirty_slices)
+                self.dirty_slices.clear()
+                full_tick = initial or not slices
+
+                if full_tick or "settings" in slices:
+                    disk_cfg = config()
+                    if disk_cfg and not initial and "settings" in slices:
+                        self.state["settings"] = disk_cfg
+
+                if full_tick or "system" in slices:
+                    old = self.state["system"]
+                    current = await system_status()
+                    if old.get("volume") and current.get("volume") and current["volume"] != old["volume"]:
+                        self.state["osd"] = {"label": "Volume", "value": current["volume"]["percent"], "until": time.time() + 2}
+                    elif old.get("brightness") is not None and current.get("brightness") != old["brightness"]:
+                        self.state["osd"] = {"label": "Brightness", "value": current["brightness"], "until": time.time() + 2}
+                    if battery_plug_changed(old.get("battery"), current.get("battery")):
+                        self.state["osd"] = {"label": current["battery"]["status"], "value": current["battery"]["percent"], "until": time.time() + 4}
+                    self.state["system"] = current
+
+                if full_tick or "usage" in slices:
+                    self.state["usage"] = usage_records()
+
+                if full_tick or "pods" in slices:
+                    self.state["pods"] = pods_status()
+
+                if initial or "windows" in slices or (full_tick and not self._hypr_events_connected):
+                    self.state["agentWindows"] = await agent_windows()
+
+                if full_tick or "screenshots" in slices:
+                    folder = screenshot_dir(self.state["settings"])
+                    shots = {str(p) for p in folder.glob("screenshot-*.png")} if folder.is_dir() else set()
+                    if not initial:
+                        self.store.add_files(list(shots - self.last_shots))
+                    self.last_shots = shots
+
+                if full_tick or "downloads" in slices:
+                    fallback, completed = self.download_tracker.scan()
+                    if completed:
+                        self.store.add_files(completed)
+                    browser = [e for e in self.state["downloads"] if not e["id"].startswith("file:") and e["updated"] > time.time() - 3600]
+                    names = {e["name"] for e in browser if e["updated"] > time.time() - 10}
+                    self.state["downloads"] = browser + [e for e in fallback if e["name"] not in names]
+
+                initial = False
                 self.publish()
             except Exception as error:
                 self.emit({"type": "error", "error": "Desktop refresh: " + str(error)[:200]})
-            await asyncio.sleep(2)
+            await self._wait_for_poll_tick()
 
     async def calendar_loop(self):
         while True:
@@ -623,7 +1082,11 @@ class Bridge:
             op, data = message.get("op"), message.get("data", {})
             if op == "approval.resolve":
                 raise ValueError("Resolve approvals through the OmaPill UI")
-            if op == "approval.wait":
+            if op not in SOCKET_ALLOWED_OPS:
+                raise ValueError("Action not allowed over Unix socket: " + str(op))
+            if op == "status":
+                result = self.redacted_status()
+            elif op == "approval.wait":
                 identity = self.approvals.create(data)
                 waiting = asyncio.create_task(self.approvals.wait(identity))
                 disconnect = asyncio.create_task(reader.read(1))
@@ -639,65 +1102,92 @@ class Bridge:
         except Exception as error:
             writer.write((json.dumps({"ok": False, "error": str(error)[:500]}) + "\n").encode())
         finally:
-            if disconnect: disconnect.cancel()
-            if waiting and not waiting.done(): waiting.cancel()
-            try: await writer.drain()
-            except (ConnectionError, BrokenPipeError): pass
+            if disconnect:
+                disconnect.cancel()
+            if waiting and not waiting.done():
+                waiting.cancel()
+            try:
+                await writer.drain()
+            except (ConnectionError, BrokenPipeError):
+                pass
             writer.close()
-            try: await writer.wait_closed()
-            except ConnectionError: pass
+            try:
+                await writer.wait_closed()
+            except ConnectionError:
+                pass
 
     async def stdin_loop(self):
         reader = asyncio.StreamReader(limit=MAX_MESSAGE)
         protocol = asyncio.StreamReaderProtocol(reader)
         await asyncio.get_running_loop().connect_read_pipe(lambda: protocol, sys.stdin)
+
         async def action(message):
             try:
                 result = await self.dispatch(message.get("op"), message.get("data", {}))
                 self.emit({"type": "result", "id": message.get("id"), "result": result})
             except Exception as error:
                 self.emit({"type": "error", "id": message.get("id"), "error": str(error)[:500]})
+
         while True:
             line = await reader.readline()
-            if not line: break
-            try: self.spawn(action(json.loads(line)))
-            except ValueError: self.emit({"type": "error", "error": "Invalid UI message"})
+            if not line:
+                break
+            try:
+                self.spawn(action(json.loads(line)))
+            except ValueError:
+                self.emit({"type": "error", "error": "Invalid UI message"})
 
     async def start(self, standalone=False):
         os.umask(0o077)
         private_dir(runtime_dir())
         lock = open(runtime_dir() / "bridge.lock", "w")
-        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError: raise RuntimeError("OmaPill bridge already running")
-        path = socket_path()
-        if path.exists(): path.unlink()
-        server = await asyncio.start_unix_server(self.handle, path=str(path), limit=MAX_MESSAGE)
-        path.chmod(0o600)
-        if shutil.which("wl-paste") and os.environ.get("WAYLAND_DISPLAY"):
-            script = Path(__file__).resolve().parent.parent / "bin/omapill"
-            for kind, mime in (("text", "text/plain"), ("image", "image/png")):
-                proc = await asyncio.create_subprocess_exec("wl-paste", "--type", kind, "--watch", str(script), "capture", mime,
-                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-                self.children.append(proc)
-        self.spawn(self.poll())
-        self.spawn(self.calendar_loop())
-        self.spawn(self.blip_loop())
-        self.spawn(self.weather_loop())
-        self.spawn(self.plexamp_loop())
-        self.spawn(self.reminder_loop())
-        self.spawn(self.apply_shortcut())
-        self.publish()
         try:
-            if standalone: await asyncio.Event().wait()
-            else: await self.stdin_loop()
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            lock.close()
+            raise RuntimeError("OmaPill bridge already running")
+        except Exception:
+            lock.close()
+            raise
+        path = socket_path()
+        server = None
+        try:
+            if path.exists():
+                path.unlink()
+            server = await asyncio.start_unix_server(self.handle, path=str(path), limit=MAX_MESSAGE)
+            path.chmod(0o600)
+            self._setup_watchers()
+            if shutil.which("wl-paste") and os.environ.get("WAYLAND_DISPLAY"):
+                self.spawn(self.wl_paste_loop("text", "text/plain"))
+                self.spawn(self.wl_paste_loop("image", "image/png"))
+            self.spawn(self._load_pins_async())
+            self.spawn(self.hyprland_event_loop())
+            self.spawn(self.poll())
+            self.spawn(self.calendar_loop())
+            self.spawn(self.blip_loop())
+            self.spawn(self.weather_loop())
+            self.spawn(self.plexamp_loop())
+            self.spawn(self.reminder_loop())
+            self.spawn(self.apply_shortcut())
+            self.publish(force_snapshot=True)
+            if standalone:
+                await asyncio.Event().wait()
+            else:
+                await self.stdin_loop()
         finally:
+            if self.watcher is not None:
+                self.watcher.close()
+                self.watcher = None
             await self.release_shortcut()
             self.approvals.close()
-            server.close(); await server.wait_closed()
-            for task in list(self.tasks): task.cancel()
+            if server is not None:
+                server.close()
+                await server.wait_closed()
+            for task in list(self.tasks):
+                task.cancel()
             await asyncio.gather(*self.tasks, return_exceptions=True)
-            for proc in self.children:
-                if proc.returncode is None: proc.terminate()
-            for proc in self.children: await proc.wait()
+            for proc in list(self.children):
+                await _terminate_proc(proc, timeout=3.0)
+            self.children.clear()
             path.unlink(missing_ok=True)
             lock.close()

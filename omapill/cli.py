@@ -15,7 +15,10 @@ from .common import MAX_MESSAGE, config, rpc
 def capture(mime):
     # wl-paste sends selection sensitivity in the watcher environment.
     if os.environ.get("CLIPBOARD_STATE") in ("sensitive", "nil", "clear"): return
-    types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=3).stdout.decode()
+    try:
+        types = subprocess.run(["wl-paste", "--list-types"], capture_output=True, timeout=3).stdout.decode()
+    except (OSError, subprocess.SubprocessError):
+        return
     if "x-kde-passwordManagerHint" in types.splitlines(): return
     payload = sys.stdin.buffer.read(4 * 1024 * 1024 + 1)
     if not payload or len(payload) > 4 * 1024 * 1024: return
